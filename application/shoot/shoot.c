@@ -15,7 +15,6 @@ static DJIMotorInstance *friction_l, *friction_r;
 static DMMotorInstance *loader;
 #define LOADER_MAX_SPEED_RAD_S 2.0f
 #define LOADER_MIT_KD 0.5f
-// static servo_instance *lid; 需要增加弹舱盖
 
 static Publisher_t *shoot_pub;
 static Shoot_Ctrl_Cmd_s shoot_cmd_recv; // 来自cmd的发射控制信息
@@ -93,15 +92,8 @@ void ShootTask()
 {
     // 从cmd获取控制数据
     bool message_received = SubGetMessage(shoot_sub, &shoot_cmd_recv);
-    bool command_valid = (shoot_cmd_recv.shoot_mode == SHOOT_OFF || shoot_cmd_recv.shoot_mode == SHOOT_ON) &&
-                         (shoot_cmd_recv.load_mode == LOAD_STOP || shoot_cmd_recv.load_mode == LOAD_REVERSE ||
-                          shoot_cmd_recv.load_mode == LOAD_BURSTFIRE) &&
-                         (shoot_cmd_recv.lid_mode == LID_OPEN || shoot_cmd_recv.lid_mode == LID_CLOSE) &&
-                         (shoot_cmd_recv.friction_mode == FRICTION_OFF || shoot_cmd_recv.friction_mode == FRICTION_ON) &&
-                         (shoot_cmd_recv.bullet_speed == BULLET_SPEED_NONE || shoot_cmd_recv.bullet_speed == BIG_AMU_10 ||
-                          shoot_cmd_recv.bullet_speed == SMALL_AMU_15 || shoot_cmd_recv.bullet_speed == BIG_AMU_16 ||
-                          shoot_cmd_recv.bullet_speed == SMALL_AMU_18 || shoot_cmd_recv.bullet_speed == SMALL_AMU_30) &&
-                         isfinite(shoot_cmd_recv.shoot_rate) && shoot_cmd_recv.shoot_rate >= 0.0f;
+    // 发射模式合法检验
+    bool command_valid = (shoot_cmd_recv.shoot_mode == SHOOT_OFF || shoot_cmd_recv.shoot_mode == SHOOT_ON);
     if (message_received && command_valid)
         DaemonReload(shoot_cmd_daemon);
 
