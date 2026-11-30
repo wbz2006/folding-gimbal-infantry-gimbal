@@ -22,49 +22,21 @@
 // #define CHASSIS_BOARD //底盘板
 #define GIMBAL_BOARD  //云台板
 
-//#define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
+// #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 当前不使用视觉串口
-
-// 底盘运动学类型
-//#define CHASSIS_DRIVE_MECANUM     // 麦克纳姆轮
-#define CHASSIS_DRIVE_OMNI_X        // X 型四全向轮
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
-// 调参时只开启一项，三项均为 0 时恢复折叠联动。
-// 上轴调参：下轴和 Yaw 保持失能。
-#ifndef GIMBAL_UPPER_PITCH_TUNING
-#define GIMBAL_UPPER_PITCH_TUNING 0
-#endif
-// 下轴调参：上轴调平、Yaw 失能，停用调平回退和动作超时。
-#ifndef GIMBAL_LOWER_PITCH_TUNING
-#define GIMBAL_LOWER_PITCH_TUNING 0
-#endif
-// Yaw 调参：固定展开请求，上下 Pitch 保持展开姿态。
-#ifndef GIMBAL_YAW_TUNING
-#define GIMBAL_YAW_TUNING 0
-#endif
-#define YAW_CHASSIS_ALIGN_ECD 2711  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
 #define GIMBAL_YAW_MECHANICAL_CENTER_DEG 270.4f // Yaw 机械中位的电机单圈角，degree
-#define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 3412      // 云台处于水平位置时编码器值,若对云台有机械改动需要修改
 #define PITCH_MAX_ANGLE 15.0f       // 部署态上 Pitch 相对水平位置的目标上限，deg
 #define PITCH_MIN_ANGLE (-15.0f)    // 部署态上 Pitch 相对水平位置的目标下限，deg
 #define APP_COMMAND_TIMEOUT_MS 50U   // 应用控制命令新鲜度上限，daemon 周期换算见 daemon.h
 #define APP_FEEDBACK_TIMEOUT_MS 50U  // 应用反馈新鲜度上限，待调度实测确认
 // 发射参数
-#define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
+#define NUM_PER_CIRCLE 12            // 拨盘一圈的装载量
 #define REDUCTION_RATIO_LOADER 1.0f  // DM4310 直驱拨盘
 #define ONE_BULLET_DELTA_ANGLE (360.0f / NUM_PER_CIRCLE)    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
-
-// 机器人底盘修改的参数,单位为mm(毫米)
-#define WHEEL_BASE 350              // 纵向轴距(前进后退方向)
-#define TRACK_WIDTH 300             // 横向轮距(左右平移方向)
-#define CENTER_GIMBAL_OFFSET_X 0    // 云台旋转中心距底盘几何中心的距离,前后方向,云台位于正中心时默认设为0
-#define CENTER_GIMBAL_OFFSET_Y 0    // 云台旋转中心距底盘几何中心的距离,左右方向,云台位于正中心时默认设为0
-#define RADIUS_WHEEL 60             // 轮子半径
-#define REDUCTION_RATIO_WHEEL 19.0f // 保留当前全向轮减速比
-#define CHASSIS_MAX_WHEEL_SPEED (6000.0f / 60.0f * (2.0f * 3.14159265358979323846f * RADIUS_WHEEL) / REDUCTION_RATIO_WHEEL) // 6000 rpm 换算为轮面 mm/s
 
 #define GYRO2GIMBAL_DIR_YAW 1       // 陀螺仪数据相较于云台的yaw的方向,1为相同,-1为相反
 #define GYRO2GIMBAL_DIR_PITCH 1     // 陀螺仪数据相较于云台的pitch的方向,1为相同,-1为相反

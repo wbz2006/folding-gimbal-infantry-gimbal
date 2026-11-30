@@ -69,9 +69,6 @@ void ShootInit()
             .tx_id = 0x06,
             .rx_id = 0x302,
         },
-        .controller_setting_init_config = {
-            .motor_reverse_flag = MOTOR_DIRECTION_REVERSE,
-        },
         .motor_type = DM4310,
     };
     loader = DMMotorInit(&loader_config);
@@ -93,7 +90,15 @@ void ShootTask()
     // 从cmd获取控制数据
     bool message_received = SubGetMessage(shoot_sub, &shoot_cmd_recv);
     // 发射模式合法检验
-    bool command_valid = (shoot_cmd_recv.shoot_mode == SHOOT_OFF || shoot_cmd_recv.shoot_mode == SHOOT_ON);
+    bool command_valid = (shoot_cmd_recv.shoot_mode == SHOOT_OFF || shoot_cmd_recv.shoot_mode == SHOOT_ON) &&
+                         (shoot_cmd_recv.load_mode == LOAD_STOP || shoot_cmd_recv.load_mode == LOAD_REVERSE ||
+                          shoot_cmd_recv.load_mode == LOAD_BURSTFIRE) &&
+                         (shoot_cmd_recv.lid_mode == LID_OPEN || shoot_cmd_recv.lid_mode == LID_CLOSE) &&
+                         (shoot_cmd_recv.friction_mode == FRICTION_OFF || shoot_cmd_recv.friction_mode == FRICTION_ON) &&
+                         (shoot_cmd_recv.bullet_speed == BULLET_SPEED_NONE || shoot_cmd_recv.bullet_speed == BIG_AMU_10 ||
+                          shoot_cmd_recv.bullet_speed == SMALL_AMU_15 || shoot_cmd_recv.bullet_speed == BIG_AMU_16 ||
+                          shoot_cmd_recv.bullet_speed == SMALL_AMU_18 || shoot_cmd_recv.bullet_speed == SMALL_AMU_30) &&
+                         isfinite(shoot_cmd_recv.shoot_rate) && shoot_cmd_recv.shoot_rate >= 0.0f;
     if (message_received && command_valid)
         DaemonReload(shoot_cmd_daemon);
 
@@ -138,7 +143,7 @@ void ShootTask()
     else
     {
         const float direction = shoot_cmd_recv.load_mode == LOAD_REVERSE ? -1.0f : 1.0f;
-        const float speed = float_constrain(shoot_cmd_recv.shoot_rate * PI2 *
+        const float speed = - float_constrain(shoot_cmd_recv.shoot_rate * PI2 *
             REDUCTION_RATIO_LOADER / NUM_PER_CIRCLE, 0.0f, LOADER_MAX_SPEED_RAD_S);
         DMMotorSetMITRef(loader, 0.0f, direction * speed, 0.0f, LOADER_MIT_KD, 0.0f);
         if (shoot_cmd_recv.shoot_mode == SHOOT_ON)
@@ -164,8 +169,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 4000);
             break;
         default: // 弹速未配置时保持关闭
-            DJIMotorSetRef(friction_l, 4000);
-            DJIMotorSetRef(friction_r, 4000);
+            DJIMotorSetRef(friction_l, 10000);
+            DJIMotorSetRef(friction_r, 10000);
             break;
         }
     }

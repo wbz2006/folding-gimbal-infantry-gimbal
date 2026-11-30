@@ -12,7 +12,7 @@
 
 // 目标位置：上 pitch 使用 IMU 角度(deg)，下 pitch 使用电机位置(rad)。
 #define GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG     (0.0f)
-#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.14f)
+#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.13f)
 #define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.2f)
 #define GIMBAL_LOWER_PITCH_MIT_KP              (100.0f)
 #define GIMBAL_LOWER_PITCH_MIT_KD              (2.5f)
@@ -160,7 +160,7 @@ static void RunTransition(uint32_t now, float lower_target,
     DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
 
     // 调平偏离时锁存下轴位置，并从调平步骤重新检查回中顺序。
-    if (!GIMBAL_LOWER_PITCH_TUNING && fold_ctrl.step != FOLD_STEP_LEVEL_UPPER_PITCH &&
+    if (fold_ctrl.step != FOLD_STEP_LEVEL_UPPER_PITCH &&
         fabsf(gimbal_IMU_data->Pitch - GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG) >
             GIMBAL_UPPER_PITCH_TOLERANCE_DEG)
     {
@@ -217,7 +217,7 @@ static void RunTransition(uint32_t now, float lower_target,
             lower_target - fold_ctrl.lower_ref,
             -ref_rate * dt, ref_rate * dt);
 
-        const bool reached = (GIMBAL_LOWER_PITCH_TUNING || upper_reached) &&
+        const bool reached = upper_reached &&
                              GimbalTargetReached(lower_position) &&
                              fabsf(fold_ctrl.lower_ref - lower_target) < 0.0001f;
         if (!reached)
@@ -376,9 +376,7 @@ void GimbalTask(void)
     const uint8_t motor_flags[] = {
         MOTOR_1_OFFLINE, MOTOR_2_OFFLINE, MOTOR_3_OFFLINE
     };
-    const uint8_t required_motor_flags = GIMBAL_UPPER_PITCH_TUNING ?
-        MOTOR_2_OFFLINE : GIMBAL_LOWER_PITCH_TUNING ?
-        MOTOR_2_OFFLINE | MOTOR_3_OFFLINE : MOTOR_1_OFFLINE | MOTOR_2_OFFLINE | MOTOR_3_OFFLINE;
+    const uint8_t required_motor_flags = MOTOR_1_OFFLINE | MOTOR_2_OFFLINE | MOTOR_3_OFFLINE;
     uint8_t disabled_motor_flags = 0;
     for (size_t i = 0; i < sizeof(motors) / sizeof(motors[0]); ++i)
     {
@@ -411,19 +409,7 @@ void GimbalTask(void)
                            (fault->motor_offline_flags & required_motor_flags) == 0 &&
                            (fault->imu_fault_flags & APP_IMU_FAULT_DATA_INVALID) == 0;
 
-    if (control_allowed && GIMBAL_UPPER_PITCH_TUNING)
-    {
-        DMMotorStop(yaw_motor);
-        DMMotorStop(lower_pitch_motor);
-        DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
-        if (upper_pitch_motor->stop_flag == MOTOR_STOP)
-            DMMotorResetPIDState(upper_pitch_motor);
-        DMMotorEnable(upper_pitch_motor);
-        fold_ctrl.active = false;
-        fold_ctrl.state = GIMBAL_FOLDING;
-        fold_ctrl.step = FOLD_STEP_LEVEL_UPPER_PITCH;
-    }
-    else if (control_allowed)
+    if (control_allowed)
     {
         UpdateFoldState(now);
         const bool transitioning = fold_ctrl.state == GIMBAL_FOLDING ||
@@ -432,16 +418,13 @@ void GimbalTask(void)
 
         if (fold_ctrl.state == GIMBAL_FOLDING)
             RunTransition(now, GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD,
-                          LOWER_PITCH_FOLD, GIMBAL_FOLDED, !GIMBAL_LOWER_PITCH_TUNING);
+                          LOWER_PITCH_FOLD, GIMBAL_FOLDED, true);
         else if (fold_ctrl.state == GIMBAL_UNFOLDING)
             RunTransition(now, GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD,
                           LOWER_PITCH_DEPLOY, GIMBAL_DEPLOYED, false);
-        else if (fold_ctrl.state == GIMBAL_FOLDED || GIMBAL_LOWER_PITCH_TUNING)
+        else if (fold_ctrl.state == GIMBAL_FOLDED)
         {
-            if (GIMBAL_LOWER_PITCH_TUNING)
-                DMMotorStop(yaw_motor);
-            else
-                HoldYawCenter();
+            HoldYawCenter();
             DMMotorEnable(upper_pitch_motor);
             DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
             SetLowerPitchRef(fold_ctrl.state == GIMBAL_FOLDED ?
@@ -457,7 +440,7 @@ void GimbalTask(void)
             SetLowerPitchRef(GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD);
             DMMotorEnable(lower_pitch_motor);
         }
-        if (!GIMBAL_LOWER_PITCH_TUNING && transitioning &&
+        if (transitioning &&
             (uint32_t)(now - fold_ctrl.action_start) >= GIMBAL_ACTION_TIMEOUT_MS)
         {
             gimbal_feedback_data.action_fault_flags |= GIMBAL_ACTION_FAULT_TIMEOUT;
@@ -470,18 +453,7 @@ void GimbalTask(void)
     {
         DMMotorStop(yaw_motor);
         DMMotorStop(lower_pitch_motor);
-        // 下轴失去反馈时，仍用健康的上轴维持调平，避免机构因重力下落。
-        if (GIMBAL_LOWER_PITCH_TUNING && enable_requested &&
-            (fault->motor_offline_flags & MOTOR_2_OFFLINE) == 0 &&
-            (fault->imu_fault_flags & APP_IMU_FAULT_DATA_INVALID) == 0)
-        {
-            DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
-            if (upper_pitch_motor->stop_flag == MOTOR_STOP)
-                DMMotorResetPIDState(upper_pitch_motor);
-            DMMotorEnable(upper_pitch_motor);
-        }
-        else
-            DMMotorStop(upper_pitch_motor);
+        DMMotorStop(upper_pitch_motor);
         fold_ctrl.active = false;
         fold_ctrl.state = gimbal_cmd_recv.request_mode == GIMBAL_REQUEST_DEPLOY ?
             GIMBAL_UNFOLDING : GIMBAL_FOLDING;

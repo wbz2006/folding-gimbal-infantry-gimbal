@@ -74,7 +74,7 @@ static gimbal_request_mode_e gimbal_request_mode; // 云台形态请求，在最
 /**
  * @brief CMD 应用初始化：遥控器、消息收发、反馈守护与板间通信。
  *
- * 初始形态请求在 Yaw 调参时为展开，其余为折叠；底盘不跟随、机器人状态 STOP。
+ * 初始形态请求为折叠；底盘不跟随、机器人状态 STOP。
  * 输入有效后按各应用健康状态分别放行。
  */
 void RobotCMDInit()
@@ -114,7 +114,7 @@ void RobotCMDInit()
     gimbal_cmd_send.pitch = 0.0f;
     gimbal_cmd_send.yaw = 0;
     gimbal_cmd_send.gimbal_mode = GIMBAL_IMU_MODE;  // 云台闭环控制模式
-    gimbal_cmd_send.request_mode = GIMBAL_YAW_TUNING ? GIMBAL_REQUEST_DEPLOY : GIMBAL_REQUEST_FOLD;
+    gimbal_cmd_send.request_mode = GIMBAL_REQUEST_FOLD;
     chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
     chassis_cmd_send.wz = 0;
 
@@ -144,16 +144,14 @@ static void GimbalPitchAngleLimit()
 }
 
 /**
- * @brief 控制输入为遥控器(调试时)的模式和控制量设置。
+ * @brief 控制输入为遥控器时的模式和控制量设置。
  *
  */
 static void RemoteControlSet(void)
 {
     const uint8_t left_switch = rc_data[TEMP].rc.switch_left;
     const uint8_t right_switch = rc_data[TEMP].rc.switch_right;
-    if (GIMBAL_YAW_TUNING)
-        gimbal_request_mode = GIMBAL_REQUEST_DEPLOY;
-    else if (switch_is_down(left_switch))
+    if (switch_is_down(left_switch))
         gimbal_request_mode = GIMBAL_REQUEST_FOLD;
     else if (switch_is_mid(left_switch))
         gimbal_request_mode = GIMBAL_REQUEST_DEPLOY;
@@ -203,7 +201,7 @@ static bool FaultActive(const App_Fault_s *fault)
  */
 static bool FeedbackReady(void)
 {
-    // 临时联调：反馈健康标志仍上报，暂不作为控制启动条件。
+    // 反馈健康标志仍上报，暂不作为控制启动条件。
     return DaemonIsOnline(gimbal_feedback_daemon) &&
            isfinite(gimbal_fetch_data.gimbal_imu_data.YawTotalAngle) &&
            isfinite(gimbal_fetch_data.yaw_motor_single_round_angle) &&
@@ -249,7 +247,7 @@ static void ArbitrateControlOutput(void)
     // 临时单向控制：底盘回包不参与放行，底盘自行处理命令失联和轮电机故障。
     const bool chassis_allowed = remote_motion && enabled && gimbal_ready;
     const bool yaw_allowed = remote_motion && enabled && gimbal_ready && deployed;
-    const bool pitch_allowed = !GIMBAL_YAW_TUNING && remote_motion && enabled && gimbal_ready && deployed;
+    const bool pitch_allowed = remote_motion && enabled && gimbal_ready && deployed;
     gimbal_cmd_send.request_mode = gimbal_request_mode; // 本地形态请求直接下发
     // 动作故障保持本地停机；右上档才发送零力矩确认，不随普通故障自动重试。
     const bool action_waiting = DaemonIsOnline(gimbal_feedback_daemon) &&
