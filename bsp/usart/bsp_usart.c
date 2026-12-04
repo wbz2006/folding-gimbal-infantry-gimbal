@@ -35,6 +35,13 @@ void USARTServiceInit(USARTInstance *_instance)
     __HAL_DMA_DISABLE_IT(_instance->usart_handle->hdmarx, DMA_IT_HT);
 }
 
+void USARTSetBaudRate(UART_HandleTypeDef *usart_handle, uint32_t baud_rate)
+{
+    usart_handle->Init.BaudRate = baud_rate;
+    if (HAL_UART_Init(usart_handle) != HAL_OK)
+        Error_Handler();
+}
+
 USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
 {
     if (idx >= DEVICE_USART_CNT) // 超过最大实例数

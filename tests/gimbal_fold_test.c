@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "bsp_usart.h"
+#include "crc_ref.h"
 #include "robot_def.h"
 #ifdef TEST_MECHANICAL_CENTER
 #undef GIMBAL_YAW_MECHANICAL_CENTER_DEG
@@ -19,7 +20,10 @@ static uint32_t now_ms;
 static CANBusStatus bus;
 static attitude_t imu;
 static USARTInstance receiver;
+static USARTInstance video_receiver;
+static uint32_t video_baud_rate;
 static void (*remote_callback)(void);
+static void (*video_callback)(void);
 static uint8_t remote_active, imu_online = 1, imu_ready;
 static uint8_t left_switch = RC_SW_DOWN, right_switch = RC_SW_UP;
 static int16_t sticks[4], dial_input;
@@ -78,7 +82,7 @@ uint8_t CANTransmit(CANInstance *can, float timeout)
             assert(yaw_motor->stop_flag == MOTOR_STOP);
             assert(upper_pitch_motor->stop_flag == MOTOR_STOP);
             assert(lower_pitch_motor->stop_flag == MOTOR_STOP);
-            assert(now_ms - last_enable_time[can->tx_id] >= GIMBAL_MOTOR_ENABLE_RETRY_MS);
+            assert(now_ms - last_enable_time[can->tx_id] >= DM_MOTOR_ENABLE_RETRY_MS);
         }
         ++enable_commands[can->tx_id];
         last_enable_time[can->tx_id] = now_ms;
@@ -88,8 +92,21 @@ uint8_t CANTransmit(CANInstance *can, float timeout)
     return 1;
 }
 
+void USARTSetBaudRate(UART_HandleTypeDef *usart_handle, uint32_t baud_rate)
+{
+    assert(usart_handle == &huart1);
+    video_baud_rate = baud_rate;
+}
+
 USARTInstance *USARTRegister(USART_Init_Config_s *config)
 {
+    if (config->usart_handle == &huart1)
+    {
+        assert(video_baud_rate == (VTX_MODULE_TYPE == VTX_MODULE_VT02 ? 115200U : 921600U));
+        video_callback = config->module_callback;
+        video_receiver.recv_buff_size = config->recv_buff_size;
+        return &video_receiver;
+    }
     remote_callback = config->module_callback;
     return &receiver;
 }
@@ -558,6 +575,20 @@ static void folded_yaw_holds_center(void)
     imu.YawTotalAngle = heading;
     sticks[2] = 0;
     step();
+    imu.Gyro[2] = 0.005f;
+    GimbalTask();
+    NEAR(yaw_torque_feedforward, 0);
+    imu.Gyro[2] = -0.005f;
+    GimbalTask();
+    NEAR(yaw_torque_feedforward, 0);
+    imu.Gyro[2] = 0.11f;
+    GimbalTask();
+    NEAR(yaw_torque_feedforward, GIMBAL_YAW_RESISTANCE_FF_NM);
+    imu.Gyro[2] = -0.11f;
+    GimbalTask();
+    NEAR(yaw_torque_feedforward, -GIMBAL_YAW_RESISTANCE_FF_NM);
+    imu.Gyro[2] = 0;
+    GimbalTask();
     puts("PASS folded Yaw: 20 s hold, restoring CAN torque in both directions after 16 s, heading changes, encoder wraps and stick isolation");
 }
 
@@ -608,6 +639,253 @@ static void unfolding_and_deployed(void)
     NEAR(gimbal_cmd_send.pitch, PITCH_MIN_ANGLE);
     puts("PASS unfold translates throughout, checks deploy feedback, then restores IMU control and pitch limits");
 }
+
+#ifdef TEST_VTX_CONTROL
+#include "crc8.h"
+
+static void chassis_heat_feedback(uint16_t heat, uint16_t limit, uint16_t cooling, uint8_t valid)
+{
+    Chassis_Upload_Data_s data = {.rest_heat = heat, .heat_limit = limit,
+                                 .cooling_rate = cooling, .heat_valid = valid};
+    uint8_t wire[sizeof(data) + CAN_COMM_OFFSET_BYTES] = {CAN_COMM_HEADER, sizeof(data)};
+    memcpy(wire + 2, &data, sizeof(data));
+    wire[sizeof(wire) - 2] = crc_8(wire + 2, sizeof(data));
+    wire[sizeof(wire) - 1] = CAN_COMM_TAIL;
+    CANInstance *can = cmd_can_comm->can_ins;
+    for (unsigned offset = 0; offset < sizeof(wire); offset += 8)
+    {
+        const unsigned remaining = sizeof(wire) - offset;
+        can->rx_len = remaining < 8 ? remaining : 8;
+        memcpy(can->rx_buff, wire + offset, can->rx_len);
+        can->can_module_callback(can);
+    }
+}
+
+static void video_frame(uint16_t keys, int16_t x, int16_t y, uint8_t left)
+{
+    uint8_t frame[21] = {0};
+    uint8_t *mouse;
+    if (VTX_MODULE_TYPE == VTX_MODULE_VT03)
+    {
+        const uint8_t header[10] = {0xa9, 0x53, 0, 4, 0x20, 0, 1, 8, 0, 8};
+        memcpy(frame, header, sizeof(header));
+        mouse = frame + 10;
+        frame[16] = left;
+        frame[17] = keys;
+        frame[18] = keys >> 8;
+    }
+    else
+    {
+        frame[0] = 0xa5;
+        frame[1] = 12;
+        frame[5] = 4;
+        frame[6] = 3;
+        mouse = frame + 7;
+        frame[13] = left;
+        frame[15] = keys;
+        frame[16] = keys >> 8;
+        Append_CRC8_Check_Sum(frame, 5);
+    }
+    mouse[0] = (uint16_t)x;
+    mouse[1] = (uint16_t)x >> 8;
+    mouse[2] = (uint16_t)y;
+    mouse[3] = (uint16_t)y >> 8;
+    Append_CRC16_Check_Sum(frame, sizeof(frame));
+    memcpy(video_receiver.recv_buff, frame, sizeof(frame));
+    video_receiver.recv_len = sizeof(frame);
+    video_callback();
+}
+
+static void video_controls(void)
+{
+    left_switch = RC_SW_UP;
+    step();
+    assert(!InputValid());
+    assert(RobotCMDGetFault()->control_fault_flags == APP_CONTROL_FAULT_VIDEO_OFFLINE);
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE);
+    assert(gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE);
+
+    // A stopped gimbal runs the existing unfold sequence again before accepting mouse motion.
+    for (unsigned i = 0; i < 300; ++i)
+    {
+        video_frame(0, 0, 0, 0);
+        positions[2] = lower_pitch_motor->pid_ref;
+        step();
+        if (gimbal_fetch_data.fold_state == GIMBAL_DEPLOYED)
+            break;
+    }
+    assert(gimbal_fetch_data.fold_state == GIMBAL_DEPLOYED);
+    video_frame((1U << 0) | (1U << 2) | (1U << 7) | (1U << 9) | (1U << 12), 66, 33, 1);
+    step();
+    assert(gimbal_cmd_send.request_mode == GIMBAL_REQUEST_DEPLOY);
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_NO_FOLLOW);
+    NEAR(chassis_cmd_send.vx, -3000);
+    NEAR(chassis_cmd_send.vy, -3000);
+    NEAR(gimbal_cmd_send.yaw, imu.YawTotalAngle - 1.0f);
+    NEAR(gimbal_cmd_send.pitch, 0.5f);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_ON);
+    assert(shoot_cmd_send.friction_mode == FRICTION_ON);
+    assert(shoot_cmd_send.load_mode == LOAD_1_BULLET);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+
+    video_frame((1U << 1) | (1U << 3), 0, 0, 0);
+    step();
+    NEAR(chassis_cmd_send.vx, 3000);
+    NEAR(chassis_cmd_send.vy, 3000);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    video_frame((1U << 8) | (1U << 11) | (1U << 12) | (1U << 13), 0, 32767, 0);
+    step();
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_FOLLOW_GIMBAL_YAW);
+    assert(chassis_cmd_send.chassis_speed_buff == 60);
+    assert(shoot_cmd_send.bullet_speed == SMALL_AMU_18);
+    assert(shoot_cmd_send.lid_mode == LID_CLOSE);
+    NEAR(gimbal_cmd_send.pitch, PITCH_MAX_ANGLE);
+
+    chassis_heat_feedback(50, 200, 20, 1);
+    video_frame(1U << 7, 0, 0, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_3_BULLET);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    video_frame(0, 0, 0, 0);
+    step();
+    chassis_heat_feedback(50, 200, 20, 1);
+    video_frame(1U << 7, 0, 0, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
+    NEAR(shoot_cmd_send.shoot_rate, 29.6f);
+    assert(chassis_fetch_data.rest_heat == 50 && chassis_fetch_data.heat_limit == 200);
+    for (unsigned i = 0; i < 20; ++i)
+    {
+        chassis_heat_feedback(188, 200, 20, 1);
+        video_frame(0, 0, 0, 1);
+        step();
+    }
+    NEAR(shoot_cmd_send.shoot_rate, 2);
+    chassis_heat_feedback(200, 200, 20, 1);
+    video_frame(0, 0, 0, 1);
+    step();
+    NEAR(shoot_cmd_send.shoot_rate, 0);
+    chassis_heat_feedback(0, 200, 20, 0);
+    video_frame(0, 0, 0, 1);
+    step();
+    NEAR(shoot_cmd_send.shoot_rate, 0);
+    chassis_heat_feedback(0, 200, 20, 1);
+    video_frame(0, 0, 0, 1);
+    step();
+    NEAR(shoot_cmd_send.shoot_rate, 30);
+    for (unsigned i = 0; i < 20; ++i)
+    {
+        video_frame(0, 0, 0, 1);
+        step();
+    }
+    assert(!chassis_link_valid);
+    NEAR(shoot_cmd_send.shoot_rate, 0);
+
+    left_switch = RC_SW_MID;
+    dial_input = -300;
+    step();
+    assert(!chassis_link_valid && !chassis_fetch_data.heat_valid);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_ON);
+    assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    chassis_heat_feedback(200, 200, 20, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    chassis_heat_feedback(0, 200, 20, 0);
+    step();
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    left_switch = RC_SW_UP;
+    video_frame(0, 0, 0, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
+    NEAR(shoot_cmd_send.shoot_rate, 0);
+    left_switch = RC_SW_MID;
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    dial_input = 0;
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    assert(shoot_cmd_send.friction_mode == FRICTION_OFF);
+    left_switch = RC_SW_UP;
+
+    video_frame(1U << 7, 0, 0, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    video_frame(0, 0, 0, 0);
+    step();
+    video_frame(1U << 7, 0, 0, 1);
+    step();
+    assert(shoot_cmd_send.load_mode == LOAD_1_BULLET);
+    NEAR(shoot_cmd_send.shoot_rate, 8);
+    puts("PASS production VTX/CMD heat path: remote burst fixed at 8 Hz, video heat/cooling limits, real CAN payload and link timeout");
+
+    dial_input = 400;
+    step();
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE);
+    assert(gimbal_cmd_send.gimbal_mode == GIMBAL_ZERO_FORCE);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_OFF);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    assert(shoot_cmd_send.friction_mode == FRICTION_OFF);
+    dial_input = 0;
+    remote_active = 0;
+    for (unsigned i = 0; i < 24; ++i)
+    {
+        video_frame(1U, 0, 0, 1);
+        step();
+    }
+    assert(VtxControlIsOnline());
+    assert(!InputValid());
+    assert(RobotCMDGetFault()->control_fault_flags == APP_CONTROL_FAULT_REMOTE_OFFLINE);
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_OFF);
+    remote_active = 1;
+    video_frame(1U, 0, 0, 1);
+    step();
+    assert(InputValid());
+    for (unsigned i = 0; i < 24; ++i) step();
+    assert(!VtxControlIsOnline());
+    assert(RobotCMDGetFault()->control_fault_flags == APP_CONTROL_FAULT_VIDEO_OFFLINE);
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_ZERO_FORCE);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_OFF);
+    NEAR(chassis_cmd_send.vx, 0);
+    NEAR(chassis_cmd_send.vy, 0);
+
+    left_switch = RC_SW_MID;
+    sticks[0] = 80;
+    sticks[1] = -120;
+    step();
+    assert(InputValid());
+    NEAR(chassis_cmd_send.vx, 120);
+    NEAR(chassis_cmd_send.vy, 80);
+
+    left_switch = RC_SW_DOWN;
+    imu.Pitch = 0;
+    positions[0] = GIMBAL_YAW_MECHANICAL_CENTER_DEG * DEGREE_2_RAD;
+    step();
+    left_switch = RC_SW_UP;
+    for (unsigned i = 0; i < 2000 && gimbal_fetch_data.fold_state != GIMBAL_FOLDED; ++i)
+    {
+        video_frame(1U, 66, 330, 1);
+        positions[2] = lower_pitch_motor->pid_ref;
+        step();
+        assert(gimbal_cmd_send.request_mode == GIMBAL_REQUEST_FOLD);
+        assert(shoot_cmd_send.shoot_mode == SHOOT_OFF);
+        assert(shoot_cmd_send.load_mode == LOAD_STOP);
+        NEAR(gimbal_cmd_send.pitch, 0);
+    }
+    assert(gimbal_fetch_data.fold_state == GIMBAL_FOLDED);
+    video_frame(1U, 66, 330, 1);
+    step();
+    assert(chassis_cmd_send.chassis_mode == CHASSIS_FOLDED_ROTATE);
+    NEAR(chassis_cmd_send.vx, -3000);
+    NEAR(chassis_cmd_send.wz, 0);
+    assert(shoot_cmd_send.shoot_mode == SHOOT_OFF);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    puts("PASS production VTX/CMD/Gimbal: keyboard and mouse, modes, pitch limit, shooting, folding, DBUS stop and VTX timeout");
+}
+#endif
 
 static void reversals_faults_and_stop(void)
 {
@@ -668,6 +946,28 @@ static void reversals_faults_and_stop(void)
     for (int i = 0; i < 160; ++i) step();
     stopped();
     assert(RobotCMDGetFault()->control_fault_flags & APP_CONTROL_FAULT_REMOTE_OFFLINE);
+    DMMotorInstance *motors[] = {yaw_motor, upper_pitch_motor, lower_pitch_motor};
+    unsigned initial_enable_commands[3];
+    for (unsigned i = 0; i < 3; ++i)
+        initial_enable_commands[i] = enable_commands[motors[i]->motor_can_instace->tx_id];
+    const float manual_positions[] = {-2.7f, -1.5f, 0.3f, 2.7f, -3.0f};
+    states[2] = 0;
+    for (unsigned i = 0; i < sizeof(manual_positions) / sizeof(manual_positions[0]); ++i)
+    {
+        positions[2] = manual_positions[i];
+        step();
+        stopped();
+        NEAR(lower_pitch_motor->measure.position, manual_positions[i]);
+        assert(lower_pitch_motor->measure.state == 0);
+        for (unsigned j = 0; j < 3; ++j)
+        {
+            const unsigned id = motors[j]->motor_can_instace->tx_id;
+            assert(!motors[j]->enable_requested);
+            assert(enable_commands[id] == initial_enable_commands[j]);
+        }
+    }
+    states[2] = 1;
+    puts("PASS remote-off LiveWatch: manual lower Pitch position feedback updates while all three motors remain stopped without enable retries");
     remote_active = 1;
     left_switch = RC_SW_DOWN;
     step();
@@ -728,6 +1028,10 @@ int main(void)
     folded_controls();
     folded_yaw_holds_center();
     unfolding_and_deployed();
+#ifdef TEST_VTX_CONTROL
+    video_controls();
+    return 0;
+#endif
     reversals_faults_and_stop();
     puts("PASS all restored folding integration tests");
 }

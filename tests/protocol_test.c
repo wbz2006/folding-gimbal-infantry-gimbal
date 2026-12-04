@@ -3,11 +3,11 @@
 #include "robot_def.h"
 _Static_assert(sizeof(chassis_mode_e) == 4, "enum wire width changed");
 _Static_assert(sizeof(Chassis_Ctrl_Cmd_s) == 24, "chassis command length changed");
-_Static_assert(sizeof(Chassis_Upload_Data_s) == 65, "chassis feedback length changed");
+_Static_assert(sizeof(Chassis_Upload_Data_s) == 71, "chassis feedback length changed");
 _Static_assert(CHASSIS_FOLDED_ROTATE == 4, "legacy enum value changed");
 _Static_assert(offsetof(Gimbal_Upload_Data_s, fold_state) == sizeof(attitude_t) + 2 * sizeof(float), "local angle layout");
 _Static_assert(sizeof(App_Fault_s) == 4, "fault layout changed");
-_Static_assert(offsetof(Chassis_Upload_Data_s, fault) == 49, "chassis fault offset changed");
+_Static_assert(offsetof(Chassis_Upload_Data_s, fault) == 55, "chassis fault offset changed");
 _Static_assert(sizeof(Gimbal_Upload_Data_s) == 58, "gimbal feedback layout changed");
 _Static_assert(sizeof(Shoot_Upload_Data_s) == 4, "shoot feedback layout changed");
 int main(void)

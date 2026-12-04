@@ -14,10 +14,14 @@
 #define GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG     (0.0f)
 #define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.12f)
 #define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.13f)
+
+// MIT 参数：下 pitch参数
 #define GIMBAL_LOWER_PITCH_MIT_KP              (100.0f)
 #define GIMBAL_LOWER_PITCH_MIT_KD              (2.5f)
+
 // MIT 力矩前馈，单位 N*m；需按实际保持力矩标定正负和大小。
 #define GIMBAL_LOWER_PITCH_MIT_TORQUE_FF_NM    (0.3f)
+#define GIMBAL_YAW_RESISTANCE_FF_NM            (0.15f)
 
 // 到位位置误差限值。
 #define GIMBAL_UPPER_PITCH_TOLERANCE_DEG      2.0f
@@ -35,10 +39,9 @@
 #define GIMBAL_LOWER_FINAL_REF_RATE_RAD_S     0.55f
 #define GIMBAL_REF_MAX_DT_S                   0.02f
 
-// 到位条件持续时间、动作超时时间及电机使能重试间隔。
+// 到位条件持续时间及动作超时时间。
 #define GIMBAL_STABLE_TIME_MS                 100U
 #define GIMBAL_ACTION_TIMEOUT_MS              15000U
-#define GIMBAL_MOTOR_ENABLE_RETRY_MS          100U
 
 typedef struct
 {
@@ -68,7 +71,7 @@ static Subscriber_t *gimbal_sub;
 static DaemonInstance *gimbal_cmd_daemon;
 static Gimbal_Upload_Data_s gimbal_feedback_data;
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;
-static uint32_t motor_enable_last_request;
+static float yaw_torque_feedforward;
 
 static GimbalFoldCtrl_s fold_ctrl = {
     .state = GIMBAL_FOLDING,
@@ -271,12 +274,14 @@ void GimbalInit(void)
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->YawTotalAngle,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[2],
+            .current_feedforward_ptr = &yaw_torque_feedforward,
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .feedforward_flag = CURRENT_FEEDFORWARD,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
         .motor_type = DM4310,
@@ -296,7 +301,7 @@ void GimbalInit(void)
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit |
                            PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 1.0f,
+                .MaxOut = 1.5f,
             },
             .speed_PID = {
                 .Kp = 1.0f,
@@ -305,7 +310,7 @@ void GimbalInit(void)
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit |
                            PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 1.0f,
+                .MaxOut = 1.5f,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->Pitch,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[0],
@@ -377,14 +382,10 @@ void GimbalTask(void)
         MOTOR_1_OFFLINE, MOTOR_2_OFFLINE, MOTOR_3_OFFLINE
     };
     const uint8_t required_motor_flags = MOTOR_1_OFFLINE | MOTOR_2_OFFLINE | MOTOR_3_OFFLINE;
-    uint8_t disabled_motor_flags = 0;
     for (size_t i = 0; i < sizeof(motors) / sizeof(motors[0]); ++i)
     {
         if (!DMMotorIsFeedbackValid(motors[i]))
             fault->motor_offline_flags |= motor_flags[i];
-        if ((required_motor_flags & motor_flags[i]) &&
-            DaemonIsOnline(motors[i]->motor_daemon) && motors[i]->measure.state == 0)
-            disabled_motor_flags |= motor_flags[i];
     }
 
     if (!INS_IsFeedbackValid())
@@ -405,12 +406,17 @@ void GimbalTask(void)
         gimbal_feedback_data.action_fault_flags == GIMBAL_ACTION_FAULT_NONE &&
         gimbal_cmd_recv.gimbal_mode == GIMBAL_IMU_MODE;
     bool control_allowed = enable_requested &&
-                           disabled_motor_flags == 0 &&
                            (fault->motor_offline_flags & required_motor_flags) == 0 &&
                            (fault->imu_fault_flags & APP_IMU_FAULT_DATA_INVALID) == 0;
 
     if (control_allowed)
     {
+        const float yaw_speed = gimbal_IMU_data->Gyro[2];
+        // 沿当前旋转方向补偿阻力，静止时不施加前馈力矩。
+        yaw_torque_feedforward = yaw_speed > GIMBAL_YAW_STABLE_SPEED_RAD_S ?
+            GIMBAL_YAW_RESISTANCE_FF_NM :
+            yaw_speed < -GIMBAL_YAW_STABLE_SPEED_RAD_S ?
+                -GIMBAL_YAW_RESISTANCE_FF_NM : 0.0f;
         UpdateFoldState(now);
         const bool transitioning = fold_ctrl.state == GIMBAL_FOLDING ||
                                    fold_ctrl.state == GIMBAL_UNFOLDING;
@@ -458,15 +464,9 @@ void GimbalTask(void)
         fold_ctrl.state = gimbal_cmd_recv.request_mode == GIMBAL_REQUEST_DEPLOY ?
             GIMBAL_UNFOLDING : GIMBAL_FOLDING;
 
-        if (enable_requested && disabled_motor_flags != 0 &&
-            (uint32_t)(now - motor_enable_last_request) >= GIMBAL_MOTOR_ENABLE_RETRY_MS)
-        {
-            motor_enable_last_request = now;
+        if (enable_requested)
             for (size_t i = 0; i < sizeof(motors) / sizeof(motors[0]); ++i)
-                if ((disabled_motor_flags & motor_flags[i]) &&
-                    CANIsReady(motors[i]->motor_can_instace))
-                    DMMotorRequestEnable(motors[i]);
-        }
+                DMMotorRequestEnable(motors[i]);
     }
 
     if (gimbal_IMU_data != NULL)

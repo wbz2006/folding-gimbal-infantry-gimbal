@@ -16,7 +16,7 @@
 
 #define MX_CAN_COMM_COUNT 4 // 注意均衡负载,一条总线上不要挂载过多的外设
 
-#define CAN_COMM_MAX_BUFFSIZE 65 // 完整逻辑包的有效数据上限；实际长度使用线上结构体的 sizeof()
+#define CAN_COMM_MAX_BUFFSIZE 71 // 完整逻辑包的有效数据上限；实际长度使用线上结构体的 sizeof()
 #define CAN_COMM_HEADER 's'      // 帧头
 #define CAN_COMM_TAIL 'e'        // 帧尾
 #define CAN_COMM_OFFSET_BYTES 4  // 's'+ datalen + 'e' + crc8

@@ -5,13 +5,17 @@
 #include <math.h>
 #include CHASSIS_SOURCE
 
-UART_HandleTypeDef huart1, huart5, huart9;
+UART_HandleTypeDef huart1, huart5, huart7, huart9;
 CAN_HandleTypeDef hcan1, hcan2, hcan3;
 static Chassis_Ctrl_Cmd_s incoming;
 static uint8_t online = 1;
 static DJIMotorInstance motors[4];
 static unsigned imu_fault_reads, cap_initializations;
+static referee_info_t referee;
+static uint8_t heat_valid = 1;
 uint32_t HAL_GetTick(void) { return 0; }
+int HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t length)
+{ (void)uart; (void)data; (void)length; return 0; }
 uint8_t INS_GetFaultFlags(void) { ++imu_fault_reads; return 0; }
 uint8_t CANIsReady(const CANInstance *can) { return can != NULL; }
 attitude_t *INS_Init(void) { static attitude_t a; return &a; }
@@ -52,14 +56,30 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 void DJIMotorStop(DJIMotorInstance *m) { m->stopped = 1; m->stop_flag = MOTOR_STOP; }
 void DJIMotorEnable(DJIMotorInstance *m) { m->stopped = 0; m->stop_flag = MOTOR_ENALBED; }
 void DJIMotorResetPIDState(DJIMotorInstance *m) { (void)m; }
-void DJIMotorSetRef(DJIMotorInstance *m, float ref) { m->ref = ref; }
+void DJIMotorSetRef(DJIMotorInstance *m, float ref) { m->ref = ref; m->motor_controller.pid_ref = ref; }
 referee_info_t *UITaskInit(UART_HandleTypeDef *uart, Referee_Interactive_info_t *ui)
-{ (void)uart; (void)ui; return NULL; }
+{ (void)uart; (void)ui; return &referee; }
+uint8_t RefereeHeatDataValid(void) { return heat_valid; }
 SuperCapInstance *SuperCapInit(SuperCap_Init_Config_s *config) { (void)config; ++cap_initializations; return NULL; }
 int main(void)
 {
     ChassisInit();
     assert(cap_initializations == 0);
+    referee.PowerHeatData.shooter_heat0 = 320;
+    referee.GameRobotState.shooter_id1_17mm_cooling_limit = 400;
+    referee.GameRobotState.shooter_id1_17mm_cooling_rate = 80;
+    ChassisTask();
+    assert(chassis_feedback_data.rest_heat == 320);
+    assert(chassis_feedback_data.heat_limit == 400);
+    assert(chassis_feedback_data.cooling_rate == 80 && chassis_feedback_data.heat_valid);
+    heat_valid = 0;
+    ChassisTask();
+    assert(!chassis_feedback_data.heat_valid);
+    heat_valid = 1;
+    referee.GameRobotState.shooter_id1_17mm_cooling_limit = 0;
+    ChassisTask();
+    assert(!chassis_feedback_data.heat_valid);
+    referee.GameRobotState.shooter_id1_17mm_cooling_limit = 400;
     for (int mode = CHASSIS_ROTATE; mode <= CHASSIS_FOLLOW_GIMBAL_YAW; ++mode)
         for (int angle = -360; angle <= 360; angle += 15)
         {
@@ -67,7 +87,7 @@ int main(void)
             ChassisTask();
             assert(fabsf(chassis_vx - (1200*cosf(angle*DEGREE_2_RAD)+500*sinf(angle*DEGREE_2_RAD))) < 0.001f);
             assert(fabsf(chassis_vy - (1200*sinf(angle*DEGREE_2_RAD)-500*cosf(angle*DEGREE_2_RAD))) < 0.001f);
-            float expected = mode == CHASSIS_ROTATE ? 4000 : mode == CHASSIS_NO_FOLLOW ? 0 :
+            float expected = mode == CHASSIS_ROTATE ? 200 : mode == CHASSIS_NO_FOLLOW ? 0 :
                 float_constrain(-50*theta_format(angle), -4500, 4500);
             assert(fabsf(chassis_cmd_recv.wz - expected) < 0.001f);
             for (int i = 0; i < 4; ++i) assert(!motors[i].stopped);

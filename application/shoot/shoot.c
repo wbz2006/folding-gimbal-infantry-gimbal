@@ -7,14 +7,18 @@
 #include "daemon.h"
 #include "general_def.h"
 #include "user_lib.h"
-#include <math.h>
 #include <stdbool.h>
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
 static DJIMotorInstance *friction_l, *friction_r;
 static DMMotorInstance *loader;
-#define LOADER_MAX_SPEED_RAD_S 2.0f
-#define LOADER_MIT_KD 0.5f
+#define LOADER_MAX_SPEED_RAD_S 6.0f
+#define LOADER_MIT_KD 0.7f
+#define LOADER_FIXED_SHOT_RATE 8.0f
+
+static loader_mode_e last_load_mode = LOAD_STOP;
+static float loader_remaining_angle;
+static float loader_last_position;
 
 static Publisher_t *shoot_pub;
 static Shoot_Ctrl_Cmd_s shoot_cmd_recv; // 来自cmd的发射控制信息
@@ -30,7 +34,7 @@ void ShootInit()
         },
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 20, // 20
+                .Kp = 10, // 20
                 .Ki = 1, // 1
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
@@ -90,15 +94,8 @@ void ShootTask()
     // 从cmd获取控制数据
     bool message_received = SubGetMessage(shoot_sub, &shoot_cmd_recv);
     // 发射模式合法检验
-    bool command_valid = (shoot_cmd_recv.shoot_mode == SHOOT_OFF || shoot_cmd_recv.shoot_mode == SHOOT_ON) &&
-                         (shoot_cmd_recv.load_mode == LOAD_STOP || shoot_cmd_recv.load_mode == LOAD_REVERSE ||
-                          shoot_cmd_recv.load_mode == LOAD_BURSTFIRE) &&
-                         (shoot_cmd_recv.lid_mode == LID_OPEN || shoot_cmd_recv.lid_mode == LID_CLOSE) &&
-                         (shoot_cmd_recv.friction_mode == FRICTION_OFF || shoot_cmd_recv.friction_mode == FRICTION_ON) &&
-                         (shoot_cmd_recv.bullet_speed == BULLET_SPEED_NONE || shoot_cmd_recv.bullet_speed == BIG_AMU_10 ||
-                          shoot_cmd_recv.bullet_speed == SMALL_AMU_15 || shoot_cmd_recv.bullet_speed == BIG_AMU_16 ||
-                          shoot_cmd_recv.bullet_speed == SMALL_AMU_18 || shoot_cmd_recv.bullet_speed == SMALL_AMU_30) &&
-                         isfinite(shoot_cmd_recv.shoot_rate) && shoot_cmd_recv.shoot_rate >= 0.0f;
+    bool command_valid = shoot_cmd_recv.shoot_mode == SHOOT_OFF ||
+                         shoot_cmd_recv.shoot_mode == SHOOT_ON;
     if (message_received && command_valid)
         DaemonReload(shoot_cmd_daemon);
 
@@ -117,9 +114,14 @@ void ShootTask()
         fault->motor_offline_flags |= MOTOR_3_OFFLINE;
     if (AppFaultUpdate(shoot_cmd_daemon, fault) != 0)
     {
+        loader_remaining_angle = 0.0f;
+        last_load_mode = LOAD_STOP;
         if (friction_l != NULL) DJIMotorStop(friction_l);
         if (friction_r != NULL) DJIMotorStop(friction_r);
         DMMotorStop(loader);
+        // CMD 会因拨盘失能下发 SHOOT_OFF，硬件使能恢复不能依赖 SHOOT_ON。
+        if (fault->comm_fault_flags == APP_COMM_FAULT_NONE)
+            DMMotorRequestEnable(loader);
         PubPushMessage(shoot_pub, &shoot_feedback_data);
         return;
     }
@@ -127,6 +129,8 @@ void ShootTask()
     // 对shoot mode等于SHOOT_STOP的情况特殊处理,直接停止所有电机(紧急停止)
     if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
     {
+        loader_remaining_angle = 0.0f;
+        last_load_mode = LOAD_STOP;
         DJIMotorStop(friction_l);
         DJIMotorStop(friction_r);
         DMMotorStop(loader);
@@ -137,17 +141,46 @@ void ShootTask()
         DJIMotorEnable(friction_r);
     }
 
-    // MIT 速度控制不使用位置反馈保持或累计转角。
-    if (shoot_cmd_recv.load_mode == LOAD_STOP)
-        DMMotorStop(loader);
-    else
+    if (shoot_cmd_recv.shoot_mode == SHOOT_ON)
     {
-        const float direction = shoot_cmd_recv.load_mode == LOAD_REVERSE ? -1.0f : 1.0f;
-        const float speed = - float_constrain(shoot_cmd_recv.shoot_rate * PI2 *
-            REDUCTION_RATIO_LOADER / NUM_PER_CIRCLE, 0.0f, LOADER_MAX_SPEED_RAD_S);
-        DMMotorSetMITRef(loader, 0.0f, direction * speed, 0.0f, LOADER_MIT_KD, 0.0f);
-        if (shoot_cmd_recv.shoot_mode == SHOOT_ON)
+        const bool was_busy = loader_remaining_angle > 0.0f;
+        if (was_busy)
+        {
+            float delta = loader->measure.position - loader_last_position;
+            // MIT 位置编码跨越映射边界时，以配置的映射周期还原本次位移。
+            if (delta > (DM_P_MAX - DM_P_MIN) * 0.5f)
+                delta -= DM_P_MAX - DM_P_MIN;
+            else if (delta < -(DM_P_MAX - DM_P_MIN) * 0.5f)
+                delta += DM_P_MAX - DM_P_MIN;
+            loader_remaining_angle += delta;
+        }
+        loader_last_position = loader->measure.position;
+
+        // 定量拨弹锁存到完成；鼠标松开不取消，SHOOT_OFF 或故障立即取消。
+        if (!was_busy)
+        {
+            if ((shoot_cmd_recv.load_mode == LOAD_1_BULLET ||
+                 shoot_cmd_recv.load_mode == LOAD_3_BULLET) &&
+                last_load_mode != shoot_cmd_recv.load_mode)
+                loader_remaining_angle = PI2 * REDUCTION_RATIO_LOADER / NUM_PER_CIRCLE *
+                    (shoot_cmd_recv.load_mode == LOAD_3_BULLET ? 3.0f : 1.0f);
+            last_load_mode = shoot_cmd_recv.load_mode;
+        }
+
+        const bool finite_shot = loader_remaining_angle > 0.0f;
+        const bool continuous = !was_busy &&
+            (shoot_cmd_recv.load_mode == LOAD_BURSTFIRE || shoot_cmd_recv.load_mode == LOAD_REVERSE);
+        if (finite_shot || continuous)
+        {
+            const float direction = !finite_shot && shoot_cmd_recv.load_mode == LOAD_REVERSE ? 1.0f : -1.0f;
+            const float rate = finite_shot ? LOADER_FIXED_SHOT_RATE : shoot_cmd_recv.shoot_rate;
+            const float speed = float_constrain(rate * PI2 *
+                REDUCTION_RATIO_LOADER / NUM_PER_CIRCLE, 0.0f, LOADER_MAX_SPEED_RAD_S);
+            DMMotorSetMITRef(loader, 0.0f, direction * speed, 0.0f, LOADER_MIT_KD, 0.0f);
             DMMotorEnable(loader);
+        }
+        else
+            DMMotorStop(loader);
     }
 
     // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
@@ -169,8 +202,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 4000);
             break;
         default: // 弹速未配置时保持关闭
-            DJIMotorSetRef(friction_l, 10000);
-            DJIMotorSetRef(friction_r, 10000);
+            DJIMotorSetRef(friction_l, 6000);
+            DJIMotorSetRef(friction_r, 6000);
             break;
         }
     }

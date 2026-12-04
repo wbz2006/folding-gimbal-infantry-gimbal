@@ -168,7 +168,8 @@ uint8_t DMMotorIsFeedbackValid(DMMotorInstance *motor)
  *
  * @param motor_ptr 电机实例指针，类型为 DMMotorInstance*。
  *
- * @note 回调只清零参考并置停止标志，实际全零 MIT 报文由周期控制函数发送。
+ * @note 保留硬件使能请求，重连后可恢复驱动使能，但不会自动恢复控制输出。
+ *       回调清零参考并置停止标志，实际全零 MIT 报文由周期控制函数发送。
  */
 static void DMMotorLostCallback(void *motor_ptr)
 {
@@ -430,6 +431,7 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config)
 
     DMMotorEnable(motor);
     DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
+    motor->enable_last_request = HAL_GetTick();
     DWT_Delay(0.1);
     DWT_Delay(0.1);
 
@@ -473,7 +475,7 @@ void DMMotorSetRef(DMMotorInstance *motor, float ref)
 }
 
 /**
- * @brief 使能达妙电机周期控制输出。
+ * @brief 请求硬件使能并开启达妙电机周期控制输出。
  *
  * @param motor 电机实例。
  */
@@ -482,12 +484,12 @@ void DMMotorEnable(DMMotorInstance *motor)
     if (motor == NULL)
         return;
     motor->stop_flag = MOTOR_ENALBED;
+    motor->enable_requested = 1;
 }
 
 void DMMotorRequestEnable(DMMotorInstance *motor)
 {
-    DMMotorSendMIT(motor, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
+    motor->enable_requested = 1;
 }
 
 void DMMotorDisable(DMMotorInstance *motor)
@@ -497,7 +499,7 @@ void DMMotorDisable(DMMotorInstance *motor)
 }
 
 /**
- * @brief 停止达妙电机周期控制输出。
+ * @brief 停止达妙电机周期控制输出并撤销硬件使能请求。
  *
  * @param motor 电机实例。
  *
@@ -508,6 +510,7 @@ void DMMotorStop(DMMotorInstance *motor)
     if (motor == NULL)
         return;
     motor->stop_flag = MOTOR_STOP;
+    motor->enable_requested = 0;
 }
 
 /**
@@ -631,6 +634,18 @@ void DMMotorSetMITRef(
  */
 static void DMMotorControlOne(DMMotorInstance *motor)
 {
+    if (motor->enable_requested && motor->measure.state == 0 &&
+        MotorIsOnline(motor->motor_daemon, motor->motor_can_instace))
+    {
+        DMMotorSendMIT(motor, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        const uint32_t now = HAL_GetTick();
+        if ((uint32_t)(now - motor->enable_last_request) >= DM_MOTOR_ENABLE_RETRY_MS)
+        {
+            motor->enable_last_request = now;
+            DMMotorSetMode(DM_CMD_MOTOR_MODE, motor);
+        }
+        return;
+    }
     if (motor->stop_flag == MOTOR_STOP)
     {
         DMMotorSendMIT(motor, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -678,7 +693,7 @@ static void DMMotorControlOne(DMMotorInstance *motor)
  * - 外部 IMU 阻抗控制；
  * - DM 内部 MIT 位置速度环控制。
  *
- * 每台电机在一个周期内只发送一帧控制报文。
+ * 每台电机每周期发送一帧控制报文；恢复使能时额外发送限频的模式命令。
  */
 void DMMotorControl(void)
 {

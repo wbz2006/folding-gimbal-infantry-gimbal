@@ -22,6 +22,7 @@
 
 /** @brief 最多注册的达妙电机数量。 */
 #define DM_MOTOR_CNT 4
+#define DM_MOTOR_ENABLE_RETRY_MS 100U
 
 /** @brief MIT 位置映射下限，单位 rad。 */
 #define DM_P_MIN (-3.141593f)
@@ -133,6 +134,8 @@ typedef struct
     DMMotor_Control_Mode_e control_mode;
 
     Motor_Working_Type_e stop_flag;             /**< 电机启停状态。 */
+    uint8_t enable_requested;                   /**< 允许周期任务恢复硬件使能，可独立于控制输出。 */
+    uint32_t enable_last_request;
     CANInstance *motor_can_instace;             /**< 绑定的 CAN 实例。 */
     DaemonInstance *motor_daemon;               /**< 反馈离线监测实例。 */
     volatile uint32_t feedback_bus_off_count;
@@ -191,25 +194,26 @@ void DMMotorSetRef(DMMotorInstance *motor, float ref);
 void DMMotorOuterLoop(DMMotorInstance *motor, Closeloop_Type_e close_loop_type);
 
 /**
- * @brief 使能电机周期控制输出。
+ * @brief 请求硬件使能并开启周期控制输出。
  *
  * @param motor 电机实例。
  */
 void DMMotorEnable(DMMotorInstance *motor);
 
 /**
- * @brief 向达妙电机发送一次 CAN 模式使能命令。
- * @note 先发送零力矩控制帧，避免恢复时沿用电机缓存的旧控制量；不更改软件启停标志。
+ * @brief 请求周期任务恢复硬件使能，不更改软件启停标志。
+ * @note 本接口不立即发送 CAN。周期任务仅对新鲜 state=0 反馈发送零控制帧并限频使能，
+ *       收到 state=1 后停止重试；DMMotorStop/DMMotorDisable 撤销该请求。
  *
  * @param motor 电机实例。
  */
 void DMMotorRequestEnable(DMMotorInstance *motor);
 
-// 同时停止软件输出并发送驱动器失能命令；恢复时需 DMMotorRequestEnable。
+// 停止输出、撤销使能请求并发送驱动器失能命令；恢复时重新请求使能。
 void DMMotorDisable(DMMotorInstance *motor);
 
 /**
- * @brief 停止电机周期控制输出。
+ * @brief 停止电机周期控制输出并撤销硬件使能请求。
  *
  * @param motor 电机实例。
  *

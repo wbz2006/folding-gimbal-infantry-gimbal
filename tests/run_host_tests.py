@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-CHASSIS = ROOT.parent / 'folding-gimbal_infantry-chassis-restore-folded-mode'
+CHASSIS = ROOT.parent / 'folding-gimbal_infantry-chassis'
 OUT = ROOT / 'build' / 'host_fold_tests'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = shutil.which('gcc')
@@ -15,7 +15,8 @@ if not CC:
 os.environ['PATH'] = str(Path(CC).parent) + os.pathsep + os.environ.get('PATH', '')
 INCLUDES = ['application/gimbal', 'application/cmd', 'modules/motor/DMmotor',
             'modules/motor', 'modules/algorithm', 'modules/imu', 'modules/master_machine',
-            'modules/remote', 'modules/message_center', 'modules/daemon', 'modules/can_comm', 'modules']
+            'modules/remote', 'modules/vtx', 'modules/referee', 'modules/heat_control',
+            'modules/message_center', 'modules/daemon', 'modules/can_comm', 'modules']
 COMMON = [CC, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter',
           '-Werror=sequence-point', '-Werror=implicit-function-declaration']
 
@@ -35,14 +36,31 @@ def run(name, sources, extra=(), board=ROOT):
 fold_sources = [ROOT/'tests/gimbal_fold_test.c', ROOT/'modules/remote/remote_control.c',
                 ROOT/'modules/can_comm/can_comm.c', ROOT/'modules/algorithm/crc8.c',
                 ROOT/'modules/algorithm/controller.c', ROOT/'modules/algorithm/user_lib.c',
-                ROOT/'modules/message_center/message_center.c', ROOT/'modules/daemon/daemon.c']
-run('gimbal_switch', fold_sources, ['-DTEST_GIMBAL_SWITCH'])
-run('gimbal_lower_pitch_coordinate', fold_sources, ['-DTEST_LOWER_PITCH_COORDINATE'])
-run('gimbal_imu_startup', fold_sources, ['-DTEST_IMU_STARTUP'])
-run('gimbal_fold', fold_sources)
-run('gimbal_fold_center', fold_sources, ['-DTEST_MECHANICAL_CENTER'])
+                ROOT/'modules/message_center/message_center.c', ROOT/'modules/daemon/daemon.c',
+                ROOT/'modules/vtx/vtx_control.c', ROOT/'modules/referee/crc_ref.c',
+                ROOT/'modules/heat_control/heat_control.c']
+fold_config = ['-DGIMBAL_FOLD_LOWER_PITCH_TARGET_RAD=-1.0f',
+               '-DGIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD=-2.0f']
+run('gimbal_switch', fold_sources, fold_config + ['-DTEST_GIMBAL_SWITCH'])
+run('gimbal_lower_pitch_coordinate', fold_sources, fold_config + ['-DTEST_LOWER_PITCH_COORDINATE'])
+run('gimbal_imu_startup', fold_sources, fold_config + ['-DTEST_IMU_STARTUP'])
+run('gimbal_fold', fold_sources, fold_config)
+run('gimbal_fold_center', fold_sources, fold_config + ['-DTEST_MECHANICAL_CENTER'])
+vtx_sources = [ROOT/'tests/vtx_test.c', ROOT/'modules/vtx/vtx_control.c',
+               ROOT/'modules/referee/crc_ref.c', ROOT/'modules/daemon/daemon.c']
+for module in (2, 3):
+    run('vtx_'+str(module), vtx_sources, ['-DTEST_VTX_MODULE='+str(module)])
+    run('gimbal_vtx_'+str(module), fold_sources,
+        fold_config + ['-DTEST_VTX_CONTROL', '-DVTX_MODULE_TYPE='+str(module)])
 run('daemon', [ROOT/'tests/daemon_test.c', ROOT/'modules/daemon/daemon.c'])
 run('imu_calibration', [ROOT/'tests/imu_calibration_test.c'])
+run('heat_control', [ROOT/'tests/heat_control_test.c', ROOT/'modules/heat_control/heat_control.c',
+                     ROOT/'modules/message_center/message_center.c'])
+run('referee_heat', [ROOT/'tests/referee_heat_test.c', CHASSIS/'modules/referee/crc_ref.c',
+                     CHASSIS/'modules/daemon/daemon.c'],
+    ['-DREFEREE_SOURCE="'+(CHASSIS/'modules/referee/rm_referee.c').as_posix()+'"',
+     '-I'+str(CHASSIS/'modules/referee'),
+     '-I'+str(CHASSIS/'Middlewares/Third_Party/FreeRTOS/Source/include')], board=CHASSIS)
 run('shoot', [ROOT/'tests/shoot_test.c', ROOT/'modules/message_center/message_center.c',
               ROOT/'modules/daemon/daemon.c', ROOT/'modules/motor/DMmotor/dmmotor.c',
               ROOT/'modules/motor/DJImotor/dji_motor.c', ROOT/'modules/algorithm/controller.c',
@@ -73,4 +91,4 @@ def declarations(text):
 
 
 assert declarations(shared[0]) == declarations(shared[1]), 'Shared declarations differ'
-print('PASS both boards share protocol declarations and ABI; wire payloads remain 24 / 65 bytes')
+print('PASS both boards share protocol declarations and ABI; wire payloads are 24 / 71 bytes')

@@ -45,6 +45,9 @@ typedef struct
  */
 USARTInstance *USARTRegister(USART_Init_Config_s *init_config);
 
+/** @brief 在 UART 初始化完成、接收服务注册前设置波特率。 */
+void USARTSetBaudRate(UART_HandleTypeDef *usart_handle, uint32_t baud_rate);
+
 /**
  * @brief 启动串口服务,需要传入一个usart实例.一般用于lost callback的情况(使用串口的模块daemon)
  *

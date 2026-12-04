@@ -25,6 +25,12 @@
 // #define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
 // #define VISION_USE_UART // 当前不使用视觉串口
 
+// USART1 图传键鼠协议：VTX_MODULE_VT02 或 VTX_MODULE_VT03，DBUS 仍负责模式切换。
+// 初始化时同步设置波特率：VT02 为 115200，VT03 为 921600。
+#ifndef VTX_MODULE_TYPE
+#define VTX_MODULE_TYPE VTX_MODULE_VT02
+#endif
+
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
 #define GIMBAL_YAW_MECHANICAL_CENTER_DEG 270.4f // Yaw 机械中位的电机单圈角，degree
@@ -211,7 +217,10 @@ typedef struct
 #if defined(CHASSIS_BOARD) || defined(GIMBAL_BOARD) // 非单板的时候底盘还将imu数据回传(若有必要)
     attitude_t chassis_imu_data;
 #endif
-    uint8_t rest_heat;           // 剩余枪口热量
+    uint16_t rest_heat;          // 当前第一路 17mm 枪口热量
+    uint16_t heat_limit;
+    uint16_t cooling_rate;
+    uint8_t heat_valid;
     Bullet_Speed_e bullet_speed; // 弹速限制
     Enemy_Color_e enemy_color;   // 0 for blue, 1 for red
     App_Fault_s fault;           // 本应用通信、电机、IMU、控制输入的分类故障状态
