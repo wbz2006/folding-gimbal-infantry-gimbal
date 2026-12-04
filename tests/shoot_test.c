@@ -102,12 +102,15 @@ static void Velocity(float expected)
     DMMotorControl();
     float encoded_velocity = (float)loader->motor_send_mailbox.velocity_des / 4095 *
                              (DM_V_MAX-DM_V_MIN) + DM_V_MIN;
-    assert(fabsf(encoded_velocity-expected) < 0.011f);
+    assert(fabsf(encoded_velocity-expected) < (DM_V_MAX-DM_V_MIN) / 4095.0f);
     assert(loader->motor_send_mailbox.Kp == 0 && loader->motor_send_mailbox.Kd > 0);
 }
 
 int main(void)
 {
+    assert(fabsf(DM_P_MIN + PI) < 0.000001f && fabsf(DM_P_MAX - PI) < 0.000001f);
+    assert(DM_V_MIN == -30.0f && DM_V_MAX == 30.0f);
+    assert(DM4310_T_MAX == 10.0f);
     // Three gimbal motors and this loader fill the production four-motor DM table.
     const Motor_Type_e gimbal_motor_types[] = {DM4340, DM4310, DM4310};
     DMMotorInstance *gimbal_motors[3];
@@ -133,12 +136,27 @@ int main(void)
     assert(REDUCTION_RATIO_LOADER == 1.0f);
 
     DMMotorEnable(loader);
+    DMMotorSetMITRef(loader, DM_P_MAX, 30.0f, 0, 0, 0);
+    DMMotorControl();
+    assert(loader->motor_send_mailbox.position_des == 65535);
+    assert(loader->motor_send_mailbox.velocity_des == 3476);
+    DMMotorSetMITRef(loader, DM_P_MIN, -30.0f, 0, 0, 0);
+    DMMotorControl();
+    assert(loader->motor_send_mailbox.position_des == 0);
+    assert(loader->motor_send_mailbox.velocity_des == 618);
     DMMotorSetMITRef(loader, 0, 0, 0, 0, 10.0f);
     DMMotorControl();
-    assert(loader->motor_send_mailbox.torque_des == 4095);
+    // TMAX=10 encodes the independent +7 N*m output limit below full scale.
+    assert(loader->motor_send_mailbox.torque_des == 3480);
     DMMotorSetMITRef(loader, 0, 0, 0, 0, -10.0f);
     DMMotorControl();
-    assert(loader->motor_send_mailbox.torque_des == 0);
+    assert(loader->motor_send_mailbox.torque_des == 614);
+    DMMotorSetMITRef(loader, 0, 0, 0, 0, 5.0f);
+    DMMotorControl();
+    assert(loader->motor_send_mailbox.torque_des == 3071);
+    DMMotorSetMITRef(loader, 0, 0, 0, 0, -5.0f);
+    DMMotorControl();
+    assert(loader->motor_send_mailbox.torque_des == 1023);
     DMMotorStop(loader);
     DMMotorControl();
 
@@ -160,7 +178,9 @@ int main(void)
     };
     FrictionFeedback(); DMFeedback(0, 1);
     DMFeedbackTorque(loader, 4095);
-    assert(fabsf(loader->measure.torque - DM4310_T_MAX) < 0.001f);
+    assert(fabsf(loader->measure.torque - 10.0f) < 0.001f);
+    DMFeedbackTorque(loader, 0);
+    assert(fabsf(loader->measure.torque + 10.0f) < 0.001f);
     DMFeedbackTorque(gimbal_motors[0], 4095);
     assert(fabsf(gimbal_motors[0]->measure.torque - DM_T_MAX) < 0.001f);
     DMFeedback(0, 1);

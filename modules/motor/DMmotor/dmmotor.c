@@ -19,7 +19,7 @@
 static uint8_t idx;
 static DMMotorInstance *dm_motor_instance[DM_MOTOR_CNT];
 
-static float DMMotorGetTorqueLimit(const DMMotorInstance *motor)
+static float DMMotorGetTorqueMappingLimit(const DMMotorInstance *motor)
 {
     return motor->motor_type == DM4310 ? DM4310_T_MAX : DM_T_MAX;
 }
@@ -140,8 +140,8 @@ static void DMMotorDecode(CANInstance *motor_can)
     measure->velocity = uint_to_float(tmp, DM_V_MIN, DM_V_MAX, 12);
 
     tmp = (uint16_t)(((rxbuff[4] & 0x0f) << 8) | rxbuff[5]);
-    const float torque_limit = DMMotorGetTorqueLimit(motor);
-    measure->torque = uint_to_float(tmp, -torque_limit, torque_limit, 12);
+    const float torque_mapping_limit = DMMotorGetTorqueMappingLimit(motor);
+    measure->torque = uint_to_float(tmp, -torque_mapping_limit, torque_mapping_limit, 12);
 
     measure->T_Mos = (float)rxbuff[6];
     measure->T_Rotor = (float)rxbuff[7];
@@ -317,9 +317,10 @@ static void DMMotorSendMIT(
         torque_des = 0.0f;
     }
 
-    const float torque_limit = DMMotorGetTorqueLimit(motor);
+    const float torque_mapping_limit = DMMotorGetTorqueMappingLimit(motor);
+    const float torque_limit = motor->motor_type == DM4310 ? DM4310_TORQUE_LIMIT : DM_T_MAX;
     LIMIT_MIN_MAX(position_des, DM_P_MIN, DM_P_MAX);
-    LIMIT_MIN_MAX(velocity_des, DM_V_MIN, DM_V_MAX);
+    LIMIT_MIN_MAX(velocity_des, -DM_V_LIMIT, DM_V_LIMIT);
     LIMIT_MIN_MAX(kp, DM_KP_MIN, DM_KP_MAX);
     LIMIT_MIN_MAX(kd, DM_KD_MIN, DM_KD_MAX);
     LIMIT_MIN_MAX(torque_des, -torque_limit, torque_limit);
@@ -329,7 +330,7 @@ static void DMMotorSendMIT(
     motor->motor_send_mailbox.velocity_des =
         float_to_uint(velocity_des, DM_V_MIN, DM_V_MAX, 12);
     motor->motor_send_mailbox.torque_des =
-        float_to_uint(torque_des, -torque_limit, torque_limit, 12);
+        float_to_uint(torque_des, -torque_mapping_limit, torque_mapping_limit, 12);
     motor->motor_send_mailbox.Kp =
         float_to_uint(kp, DM_KP_MIN, DM_KP_MAX, 12);
     motor->motor_send_mailbox.Kd =

@@ -24,19 +24,23 @@
 #define DM_MOTOR_CNT 4
 
 /** @brief MIT 位置映射下限，单位 rad。 */
-#define DM_P_MIN (-12.5f)
+#define DM_P_MIN (-3.141593f)
 /** @brief MIT 位置映射上限，单位 rad。 */
-#define DM_P_MAX (12.5f)
+#define DM_P_MAX (3.141593f)
 /** @brief MIT 速度映射下限，单位 rad/s。 */
-#define DM_V_MIN (-20.94f)
+#define DM_V_MIN (-30.0f)
 /** @brief MIT 速度映射上限，单位 rad/s。 */
-#define DM_V_MAX (20.94f)
+#define DM_V_MAX (30.0f)
+/** @brief 保留原有速度指令限幅，独立于 VMAX 映射量程，单位 rad/s。 */
+#define DM_V_LIMIT (20.94f)
 /** @brief MIT 力矩映射下限，单位 N*m。 */
 #define DM_T_MIN (-12.5f)
 /** @brief MIT 力矩映射上限，单位 N*m。 */
 #define DM_T_MAX (12.5f)
-/** @brief DM-J4310-2EC 峰值输出扭矩，映射范围需与达妙调试助手 T_MAX 一致。 */
-#define DM4310_T_MAX (7.0f)
+/** @brief DM4310 的 TMAX 映射量程，需与电机端设置一致，单位 N*m。 */
+#define DM4310_T_MAX (10.0f)
+/** @brief 保留原有 DM4310 力矩指令限幅，独立于 TMAX 映射量程，单位 N*m。 */
+#define DM4310_TORQUE_LIMIT (7.0f)
 /** @brief MIT 位置刚度映射下限。 */
 #define DM_KP_MIN (0.0f)
 /** @brief MIT 位置刚度映射上限。 */

@@ -116,6 +116,7 @@ static void remote_frame(void)
 static void motor_feedback(DMMotorInstance *motor, float position, float velocity, uint8_t state)
 {
     CANInstance *can = motor->motor_can_instace;
+    position = remainderf(position, PI2);
     const uint16_t p = float_to_uint(position, DM_P_MIN, DM_P_MAX, 16);
     const uint16_t v = float_to_uint(velocity, DM_V_MIN, DM_V_MAX, 12);
     const uint8_t frame[8] = {(state << 4) | can->tx_id, p >> 8, p, v >> 4,
@@ -123,6 +124,39 @@ static void motor_feedback(DMMotorInstance *motor, float position, float velocit
     memcpy(can->rx_buff, frame, sizeof(frame));
     can->rx_len = sizeof(frame);
     can->can_module_callback(can);
+}
+
+static void fixed_feedback_mapping(void)
+{
+    const uint8_t frames[][8] = {
+        {0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 25, 25},
+        {0x13, 0xff, 0xff, 0xff, 0xff, 0xff, 25, 25},
+        {0x13, 0x80, 0x00, 0x80, 0x08, 0x00, 25, 25},
+        {0x13, 0xbf, 0xff, 0x80, 0x08, 0x00, 25, 25},
+        {0x13, 0x40, 0x00, 0x80, 0x08, 0x00, 25, 25},
+    };
+    const float expected_positions[] = {-3.141593f, 3.141593f, 0.0f, 1.5707963f, -1.5707963f};
+    const float expected_angles[] = {180.0f, 180.0f, 0.0f, 90.0f, 270.0f};
+    CANInstance *can = yaw_motor->motor_can_instace;
+    float negative_pi_angle = 0.0f;
+    for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i)
+    {
+        memcpy(can->rx_buff, frames[i], sizeof(frames[i]));
+        can->rx_len = sizeof(frames[i]);
+        can->can_module_callback(can);
+        NEAR(yaw_motor->measure.position, expected_positions[i]);
+        assert(fabsf(theta_format(yaw_motor->measure.angle_single_round - expected_angles[i])) < 0.006f);
+        if (i < 2)
+        {
+            NEAR(yaw_motor->measure.velocity, i ? 30.0f : -30.0f);
+            NEAR(yaw_motor->measure.torque, i ? 10.0f : -10.0f);
+            if (i == 0)
+                negative_pi_angle = yaw_motor->measure.angle_single_round;
+            else
+                NEAR(yaw_motor->measure.angle_single_round, negative_pi_angle);
+        }
+    }
+    puts("PASS fixed CAN feedback bytes: position +/-pi, velocity +/-30, torque +/-10, 0/90/270 degrees and continuous single-turn angle across the position seam");
 }
 
 #ifdef TEST_LOWER_PITCH_COORDINATE
@@ -263,7 +297,8 @@ static void lower_pitch_switch_holds_load(void)
     {
         const bool from_fold = test % 2 == 0;
         const float ref = test < 2 ? (from_fold ? GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD :
-                                                 GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD) : -2.7f;
+                                                 GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD) :
+            0.5f * (GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD + GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD);
         left_switch = from_fold ? RC_SW_DOWN : RC_SW_MID;
         positions[2] = ref + 0.004f;
         step();
@@ -303,7 +338,8 @@ static void lower_pitch_switch_holds_load(void)
     dial_input = 400;
     step();
     stopped();
-    positions[2] = -2.65f;
+    positions[2] = 0.5f * (GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD +
+                           GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD) + 0.015f;
     dial_input = 0;
     step();
     assert(fold_ctrl.active);
@@ -319,7 +355,7 @@ static void lower_pitch_switch_holds_load(void)
 static void lower_pitch_power_on_coordinate(void)
 {
     Motor_Control_Setting_s motor_feed = {.angle_feedback_source = MOTOR_FEED};
-    const float raw_positions[] = {-9.0f, -3.3f, 2.61635f, 9.0f};
+    const float raw_positions[] = {-3.0f, -1.0f, 2.61635f, 3.0f};
     for (unsigned i = 0; i < sizeof(raw_positions) / sizeof(raw_positions[0]); ++i)
     {
         motor_feedback(yaw_motor, raw_positions[i], 0, 1);
@@ -331,10 +367,11 @@ static void lower_pitch_power_on_coordinate(void)
     motor_feedback(lower_pitch_motor, 2.61635f, 0, 1);
     DMMotorSetPositionCenter(lower_pitch_motor, 3.1f);
     NEAR(lower_pitch_motor->measure.control_position, 2.61635f);
-    DMMotorSetPositionCenter(lower_pitch_motor,
-        0.5f * (GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD + GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD));
+    DMMotorSetPositionCenter(lower_pitch_motor, -2.665f);
     NEAR(lower_pitch_motor->measure.position, 2.61635f);
     NEAR(lower_pitch_motor->measure.control_position, -3.666835f);
+    DMMotorSetPositionCenter(lower_pitch_motor,
+        0.5f * (GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD + GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD));
 
     remote_active = 1;
     fresh[0] = fresh[1] = fresh[2] = 1;
@@ -342,7 +379,7 @@ static void lower_pitch_power_on_coordinate(void)
     imu.Pitch = 0;
     positions[0] = GIMBAL_YAW_MECHANICAL_CENTER_DEG * DEGREE_2_RAD;
     velocities[2] = 0;
-    const float mechanical_positions[] = {-3.666835f, -3.35f, -3.05f, -2.35f, -2.05f};
+    const float mechanical_positions[] = {-2.6f, -2.2f, -1.7f, -1.3f, -0.8f};
     for (unsigned test = 0; test < sizeof(mechanical_positions) / sizeof(mechanical_positions[0]); ++test)
     {
         const float position = mechanical_positions[test];
@@ -357,7 +394,7 @@ static void lower_pitch_power_on_coordinate(void)
             dial_input = 400;
             step();
             stopped();
-            NEAR(lower_pitch_motor->measure.position, raw_position);
+            NEAR(lower_pitch_motor->measure.position, position);
             NEAR(lower_pitch_motor->measure.control_position, position);
 
             dial_input = 0;
@@ -374,7 +411,7 @@ static void lower_pitch_power_on_coordinate(void)
             assert(lower_pitch_motor->mit_config.kd == GIMBAL_LOWER_PITCH_MIT_KD);
             assert(lower_pitch_motor->mit_config.torque_des ==
                    GIMBAL_LOWER_PITCH_MIT_TORQUE_FF_NM);
-            assert(direction * (lower_pitch_commanded_position() - raw_position) > 0.0f);
+            assert(direction * (lower_pitch_commanded_position() - position) > 0.0f);
         }
     }
 
@@ -389,7 +426,7 @@ static void lower_pitch_power_on_coordinate(void)
         assert(GimbalTargetReached(LOWER_PITCH_DEPLOY));
         assert(fold_ctrl.state == GIMBAL_DEPLOYED);
     }
-    puts("PASS DM position coordinates: opt-in per motor, immediate center update, raw feedback retained, unconfigured multi-turn feedback unchanged; lower Pitch startup, MIT target direction and arrival");
+    puts("PASS DM position coordinates: single-turn feedback, opt-in per-motor center mapping across the seam, equivalent turns; lower Pitch startup, MIT target direction and arrival without crossing the MIT seam");
 }
 #endif
 
@@ -673,6 +710,7 @@ int main(void)
     assert(lower_pitch_motor->control_mode == DMMOTOR_CONTROL_MIT);
     assert(yaw_motor->motor_type == DM4310 && upper_pitch_motor->motor_type == DM4310 &&
            lower_pitch_motor->motor_type == DM4310);
+    fixed_feedback_mapping();
     calibration_keeps_motors_disabled();
 #ifdef TEST_LOWER_PITCH_COORDINATE
     lower_pitch_power_on_coordinate();

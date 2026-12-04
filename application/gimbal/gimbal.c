@@ -12,8 +12,8 @@
 
 // 目标位置：上 pitch 使用 IMU 角度(deg)，下 pitch 使用电机位置(rad)。
 #define GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG     (0.0f)
-#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.13f)
-#define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.2f)
+#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.12f)
+#define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.13f)
 #define GIMBAL_LOWER_PITCH_MIT_KP              (100.0f)
 #define GIMBAL_LOWER_PITCH_MIT_KD              (2.5f)
 // MIT 力矩前馈，单位 N*m；需按实际保持力矩标定正负和大小。
