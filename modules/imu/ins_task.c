@@ -22,17 +22,33 @@
 #include "daemon.h"
 
 static INS_t INS;
-static DaemonInstance *ins_feedback_daemon;
 static volatile uint8_t ins_ready;
+static volatile uint8_t imu_fault_flags = APP_IMU_FAULT_OFFLINE;
+static volatile uint8_t has_sample;
+static volatile uint32_t last_sample_tick;
+
+uint8_t INS_IsInitialized(void)
+{
+    return INS.init;
+}
 
 uint8_t INS_IsReady(void)
 {
     return ins_ready;
 }
 
+uint8_t INS_GetFaultFlags(void)
+{
+    uint8_t flags = imu_fault_flags;
+    if (!INS.init || !has_sample ||
+        (uint32_t)(HAL_GetTick() - last_sample_tick) >= INS_FEEDBACK_TIMEOUT_MS)
+        flags |= APP_IMU_FAULT_OFFLINE;
+    return flags;
+}
+
 uint8_t INS_IsFeedbackValid(void)
 {
-    return BMI088_IsReadValid() && DaemonIsOnline(ins_feedback_daemon);
+    return BMI088_IsReadValid() && INS_GetFaultFlags() == APP_IMU_FAULT_NONE;
 }
 static IMU_Param_t IMU_Param;
 
@@ -58,32 +74,49 @@ static void IMUPWMSet(uint16_t pwm)
     __HAL_TIM_SetCompare(&htim3, TIM_CHANNEL_4, pwm);
 }
 
-// 使用加速度计的数据初始化Roll和Pitch,而Yaw置0,这样可以避免在初始时候的姿态估计误差
-static void InitQuaternion(float *init_q4)
+static uint8_t BuildQuaternionFromAccel(const float acc_in[3], float *init_q4)
 {
-    float acc_init[3] = {0};
+    float acc_init[3] = {acc_in[X], acc_in[Y], acc_in[Z]};
     float gravity_norm[3] = {0, 0, 1}; // 导航系重力加速度矢量,归一化后为(0,0,1)
     float axis_rot[3] = {0};           // 旋转轴
+
+    float norm_sq = Dot3d(acc_init, acc_init);
+    if (!isfinite(norm_sq) || norm_sq < 1e-6f)
+        return 0;
+    Norm3d(acc_init);
+    // 计算原始加速度矢量和导航系重力加速度矢量的夹角（输入夹紧避免浮点误差触发 acosf NaN）
+    float angle = acosf(float_constrain(Dot3d(acc_init, gravity_norm), -1.0f, 1.0f));
+    Cross3d(acc_init, gravity_norm, axis_rot);
+    // 重力方向平行时叉积为零；水平放置用单位四元数，倒置用绕 X 轴旋转 180°，避免 Norm3d 除零产 NaN。
+    if (Dot3d(axis_rot, axis_rot) < 1e-12f)
+        axis_rot[0] = 1.0f;
+    else
+        Norm3d(axis_rot);
+    init_q4[0] = cosf(angle / 2.0f);
+    init_q4[1] = axis_rot[0] * sinf(angle / 2.0f);
+    init_q4[2] = axis_rot[1] * sinf(angle / 2.0f);
+    init_q4[3] = 0.0f;
+    return isfinite(init_q4[0]) && isfinite(init_q4[1]) && isfinite(init_q4[2]);
+}
+
+// 使用加速度计的数据初始化Roll和Pitch,而Yaw置0,这样可以避免在初始时候的姿态估计误差
+static uint8_t InitQuaternion(float *init_q4)
+{
+    float acc_init[3] = {0};
     // 读取100次加速度计数据,取平均值作为初始值
     for (uint8_t i = 0; i < 100; ++i)
     {
-        BMI088_Read(&BMI088);
+        if (!BMI088_Read(&BMI088))
+            return 0;
         acc_init[X] += BMI088.Accel[X];
         acc_init[Y] += BMI088.Accel[Y];
         acc_init[Z] += BMI088.Accel[Z];
         DWT_Delay(0.001);
     }
     for (uint8_t i = 0; i < 3; ++i)
-        acc_init[i] /= 100;
+        acc_init[i] /= 100.0f;
     IMUMapToGimbalFrame(acc_init);
-    Norm3d(acc_init);
-    // 计算原始加速度矢量和导航系重力加速度矢量的夹角
-    float angle = acosf(Dot3d(acc_init, gravity_norm));
-    Cross3d(acc_init, gravity_norm, axis_rot);
-    Norm3d(axis_rot);
-    init_q4[0] = cosf(angle / 2.0f);
-    for (uint8_t i = 0; i < 2; ++i)
-        init_q4[i + 1] = axis_rot[i] * sinf(angle / 2.0f); // 轴角公式,第三轴为0(没有z轴分量)
+    return BuildQuaternionFromAccel(acc_init, init_q4);
 }
 
 attitude_t *INS_GetData(void)
@@ -91,23 +124,30 @@ attitude_t *INS_GetData(void)
     return (attitude_t *)&INS.Gyro;
 }
 
+void INS_GetAttitudeSnapshot(attitude_t *out)
+{
+    if (out == NULL)
+        return;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    *out = *(const attitude_t *)&INS.Gyro;
+    __set_PRIMASK(primask);
+}
+
 attitude_t *INS_Init(void)
 {
-    if (!INS.init)
-        INS.init = 1;
-    else
+    if (INS.init)
         return INS_GetData();
 
     IMUPWMSet(0);
     HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_4);
 
-    while (BMI088Init(&hspi2, 1) != BMI088_NO_ERROR)
-        ;
-    Daemon_Init_Config_s daemon_config = {
-        .reload_count = DAEMON_COUNT_FROM_MS(INS_FEEDBACK_TIMEOUT_MS),
-        .require_first_reload = 1,
-    };
-    ins_feedback_daemon = DaemonRegister(&daemon_config);
+    // 单次非阻塞尝试：失败时保留未初始化状态供 INS 任务按间隔重试，不死循环砖死云台。
+    if (BMI088Init(&hspi2, 1) != BMI088_NO_ERROR)
+    {
+        imu_fault_flags = APP_IMU_FAULT_OFFLINE;
+        return INS_GetData();
+    }
     IMU_Param.scale[X] = 1;
     IMU_Param.scale[Y] = 1;
     IMU_Param.scale[Z] = 1;
@@ -116,11 +156,16 @@ attitude_t *INS_Init(void)
     IMU_Param.Roll = 0;
     IMU_Param.flag = 1;
     float init_quaternion[4] = {0};
-    InitQuaternion(init_quaternion);
+    if (!InitQuaternion(init_quaternion))
+    {
+        imu_fault_flags = APP_IMU_FAULT_DATA_INVALID;
+        return INS_GetData();
+    }
     IMU_QuaternionEKF_Init(init_quaternion, 10, 0.001, 1000000, 1, 0);
     // noise of accel is relatively big and of high freq,thus lpf is used
-    INS.AccelLPF = 0.0085;
+    INS.AccelLPF = 0.0085f;
     DWT_GetDeltaT(&INS_DWT_Count);
+    INS.init = 1;
     return INS_GetData();
 }
 
@@ -131,35 +176,48 @@ void INS_Task(void)
     const float gravity[3] = {0, 0, 9.81f};
 
     dt = DWT_GetDeltaT(&INS_DWT_Count);
+    if (!isfinite(dt) || dt < 0.0f)
+        dt = 0.0f;
+    else if (dt > 0.05f)
+        dt = 0.05f;
     t += dt;
+    if (!INS.init)
+        return;
 
     // ins update
     if ((count % 1) == 0)
     {
-        BMI088_Read(&BMI088);
-        if (!BMI088_IsReadValid())
+        if (!BMI088_Read(&BMI088))
         {
+            imu_fault_flags = APP_IMU_FAULT_DATA_INVALID;
+            IMUPWMSet(0);
             return;
         }
 
-        INS.Accel[X] = BMI088.Accel[X];
-        INS.Accel[Y] = BMI088.Accel[Y];
-        INS.Accel[Z] = BMI088.Accel[Z];
-        INS.Gyro[X] = BMI088.Gyro[X];
-        INS.Gyro[Y] = BMI088.Gyro[Y];
-        INS.Gyro[Z] = BMI088.Gyro[Z];
-        IMUMapToGimbalFrame(INS.Accel);
-        IMUMapToGimbalFrame(INS.Gyro);
+        float accel_sample[3] = {BMI088.Accel[X], BMI088.Accel[Y], BMI088.Accel[Z]};
+        float gyro_sample[3] = {BMI088.Gyro[X], BMI088.Gyro[Y], BMI088.Gyro[Z]};
+        IMUMapToGimbalFrame(accel_sample);
+        IMUMapToGimbalFrame(gyro_sample);
 
         // demo function,用于修正安装误差,可以不管,本demo暂时没用
-        IMU_Param_Correction(&IMU_Param, INS.Gyro, INS.Accel);
-
-        // 计算重力加速度矢量和b系的XY两轴的夹角,可用作功能扩展,本demo暂时没用
-        // INS.atanxz = -atan2f(INS.Accel[X], INS.Accel[Z]) * 180 / PI;
-        // INS.atanyz = atan2f(INS.Accel[Y], INS.Accel[Z]) * 180 / PI;
+        IMU_Param_Correction(&IMU_Param, gyro_sample, accel_sample);
 
         // 核心函数,EKF更新四元数
-        IMU_QuaternionEKF_Update(INS.Gyro[X], INS.Gyro[Y], INS.Gyro[Z], INS.Accel[X], INS.Accel[Y], INS.Accel[Z], dt);
+        IMU_QuaternionEKF_Update(gyro_sample[X], gyro_sample[Y], gyro_sample[Z],
+                                 accel_sample[X], accel_sample[Y], accel_sample[Z], dt);
+
+        if (!isfinite(QEKF_INS.Roll) || !isfinite(QEKF_INS.Pitch) ||
+            !isfinite(QEKF_INS.Yaw) || !isfinite(QEKF_INS.YawTotalAngle) ||
+            !isfinite(QEKF_INS.q[0]) || !isfinite(QEKF_INS.q[1]) ||
+            !isfinite(QEKF_INS.q[2]) || !isfinite(QEKF_INS.q[3]))
+        {
+            imu_fault_flags = APP_IMU_FAULT_DATA_INVALID;
+            IMUPWMSet(0);
+            float recover_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            if (BuildQuaternionFromAccel(accel_sample, recover_q))
+                IMU_QuaternionEKF_Init(recover_q, 10, 0.001, 1000000, 1, 0);
+            return;
+        }
 
         memcpy(INS.q, QEKF_INS.q, sizeof(QEKF_INS.q));
 
@@ -171,18 +229,35 @@ void INS_Task(void)
         // 将重力从导航坐标系n转换到机体系b,随后根据加速度计数据计算运动加速度
         float gravity_b[3];
         EarthFrameToBodyFrame(gravity, gravity_b, INS.q);
-        for (uint8_t i = 0; i < 3; ++i) // 同样过一个低通滤波
+        float lpf_denom = INS.AccelLPF + dt;
+        if (lpf_denom > 1e-6f)
         {
-            INS.MotionAccel_b[i] = (INS.Accel[i] - gravity_b[i]) * dt / (INS.AccelLPF + dt) + INS.MotionAccel_b[i] * INS.AccelLPF / (INS.AccelLPF + dt);
+            for (uint8_t i = 0; i < 3; ++i) // 同样过一个低通滤波
+            {
+                INS.MotionAccel_b[i] = (accel_sample[i] - gravity_b[i]) * dt / lpf_denom +
+                                       INS.MotionAccel_b[i] * INS.AccelLPF / lpf_denom;
+            }
         }
         BodyFrameToEarthFrame(INS.MotionAccel_b, INS.MotionAccel_n, INS.q); // 转换回导航系n
 
+        // 短临界区原子提交完整姿态帧，避免控制任务读取到跨周期撕裂数据。
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        INS.Accel[X] = accel_sample[X];
+        INS.Accel[Y] = accel_sample[Y];
+        INS.Accel[Z] = accel_sample[Z];
+        INS.Gyro[X] = gyro_sample[X];
+        INS.Gyro[Y] = gyro_sample[Y];
+        INS.Gyro[Z] = gyro_sample[Z];
         INS.Yaw = QEKF_INS.Yaw;
         INS.Pitch = QEKF_INS.Pitch;
         INS.Roll = QEKF_INS.Roll;
         INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
-        DaemonReload(ins_feedback_daemon);
+        last_sample_tick = HAL_GetTick();
+        has_sample = 1;
         ins_ready = 1;
+        imu_fault_flags = APP_IMU_FAULT_NONE;
+        __set_PRIMASK(primask);
     }
 
     if ((count++ % 1000) == 0)

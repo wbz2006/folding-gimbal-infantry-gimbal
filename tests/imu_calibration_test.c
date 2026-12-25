@@ -6,7 +6,9 @@
 #include "BMI088driver.c"
 
 SPI_HandleTypeDef *BMI088_SPI;
-uint8_t BMI088_SPI_Read_OK = 1;
+static uint8_t BMI088_SPI_Read_OK = 1;
+void BMI088_BeginTransfer(void) { BMI088_SPI_Read_OK = 1; }
+uint8_t BMI088_TransferFailed(void) { return !BMI088_SPI_Read_OK; }
 static double sim_time, byte_seconds;
 static unsigned samples;
 static int mode, selected, command_seen, read_op, address, byte_index;

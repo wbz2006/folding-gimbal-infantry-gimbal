@@ -8,16 +8,13 @@
 float BMI088_ACCEL_SEN = BMI088_ACCEL_6G_SEN;
 float BMI088_GYRO_SEN = BMI088_GYRO_2000_SEN;
 
-static uint8_t res = 0;
-static uint8_t write_reg_num = 0;
-static uint8_t error = BMI088_NO_ERROR;
 float gyroDiff[3], gNormDiff;
 
 uint8_t caliOffset = 1;
 int16_t caliCount = 0;
 
 IMU_Data_t BMI088;
-static uint8_t read_valid;
+static volatile uint8_t read_valid = 0;
 
 uint8_t BMI088_IsReadValid(void) { return read_valid; }
 
@@ -97,13 +94,17 @@ static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088);
 
 uint8_t BMI088Init(SPI_HandleTypeDef *bmi088_SPI, uint8_t calibrate)
 {
+    uint8_t error = BMI088_NO_ERROR;
     BMI088_SPI = bmi088_SPI;
-    error = BMI088_NO_ERROR;
+    read_valid = 0;
+    BMI088_BeginTransfer();
 
     error |= bmi088_accel_init();
     error |= bmi088_gyro_init();
     if (error != BMI088_NO_ERROR)
         return error;
+    if (BMI088_TransferFailed())
+        return BMI088_NO_SENSOR;
     if (calibrate)
         return Calibrate_MPU_Offset(&BMI088);
     else
@@ -121,12 +122,12 @@ uint8_t BMI088Init(SPI_HandleTypeDef *bmi088_SPI, uint8_t calibrate)
 
 static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088)
 {
-    static float startTime;
+    float startTime;
     // At the measured SPI sampling rate, 30000 samples span about 20 s.
-    static uint16_t CaliTimes = 30000;
-    uint8_t buf[8] = {0, 0, 0, 0, 0, 0};
+    const uint16_t CaliTimes = 30000;
+    uint8_t buf[8] = {0};
     int16_t bmi088_raw_temp;
-    float gyroMax[3], gyroMin[3];
+    float gyroMax[3] = {0}, gyroMin[3] = {0};
     float gNormTemp = 0.0f, gNormMax = 0.0f, gNormMin = 0.0f;
 
     startTime = DWT_GetTimeline_s();
@@ -145,12 +146,11 @@ static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088)
                 LOGERROR("[BMI088] Calibration timed out");
                 return BMI088_CALI_TIMEOUT;
             }
-            BMI088_SPI_Read_OK = 1;
+            BMI088_BeginTransfer();
             uint8_t accel_id;
             BMI088_accel_read_single_reg(BMI088_ACC_CHIP_ID, accel_id);
-            read_valid = accel_id == BMI088_ACC_CHIP_ID_VALUE;
             BMI088_accel_read_muli_reg(BMI088_ACCEL_XOUT_L, buf, 6);
-            if (!read_valid || !BMI088_SPI_Read_OK)
+            if (BMI088_TransferFailed() || accel_id != BMI088_ACC_CHIP_ID_VALUE)
                 return BMI088_NO_SENSOR;
             bmi088_raw_temp = (int16_t)((buf[1]) << 8) | buf[0];
             bmi088->Accel[0] = bmi088_raw_temp * BMI088_ACCEL_SEN;
@@ -164,20 +164,17 @@ static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088)
             bmi088->gNorm += gNormTemp;
 
             BMI088_gyro_read_muli_reg(BMI088_GYRO_CHIP_ID, buf, 8);
-            if (buf[0] == BMI088_GYRO_CHIP_ID_VALUE && BMI088_SPI_Read_OK)
-            {
-                bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
-                bmi088->Gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN;
-                bmi088->GyroOffset[0] += bmi088->Gyro[0];
-                bmi088_raw_temp = (int16_t)((buf[5]) << 8) | buf[4];
-                bmi088->Gyro[1] = bmi088_raw_temp * BMI088_GYRO_SEN;
-                bmi088->GyroOffset[1] += bmi088->Gyro[1];
-                bmi088_raw_temp = (int16_t)((buf[7]) << 8) | buf[6];
-                bmi088->Gyro[2] = bmi088_raw_temp * BMI088_GYRO_SEN;
-                bmi088->GyroOffset[2] += bmi088->Gyro[2];
-            }
-            else
+            if (BMI088_TransferFailed() || buf[0] != BMI088_GYRO_CHIP_ID_VALUE)
                 return BMI088_NO_SENSOR;
+            bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
+            bmi088->Gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN;
+            bmi088->GyroOffset[0] += bmi088->Gyro[0];
+            bmi088_raw_temp = (int16_t)((buf[5]) << 8) | buf[4];
+            bmi088->Gyro[1] = bmi088_raw_temp * BMI088_GYRO_SEN;
+            bmi088->GyroOffset[1] += bmi088->Gyro[1];
+            bmi088_raw_temp = (int16_t)((buf[7]) << 8) | buf[6];
+            bmi088->Gyro[2] = bmi088_raw_temp * BMI088_GYRO_SEN;
+            bmi088->GyroOffset[2] += bmi088->Gyro[2];
 
             if (i == 0)
             {
@@ -224,6 +221,8 @@ static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088)
             bmi088->GyroOffset[i] /= (float)CaliTimes;
 
         BMI088_accel_read_muli_reg(BMI088_TEMP_M, buf, 2);
+        if (BMI088_TransferFailed())
+            return BMI088_NO_SENSOR;
         bmi088_raw_temp = (int16_t)((buf[0] << 3) | (buf[1] >> 5));
         if (bmi088_raw_temp > 1023)
             bmi088_raw_temp -= 2048;
@@ -245,6 +244,8 @@ static uint8_t Calibrate_MPU_Offset(IMU_Data_t *bmi088)
 
 uint8_t bmi088_accel_init(void)
 {
+    uint8_t res = 0;
+    uint8_t write_reg_num = 0;
     // check commiunication
     BMI088_accel_read_single_reg(BMI088_ACC_CHIP_ID, res);
     DWT_Delay(0.001);
@@ -261,7 +262,7 @@ uint8_t bmi088_accel_init(void)
     DWT_Delay(0.001);
 
     // check the "who am I"
-    if (res != BMI088_ACC_CHIP_ID_VALUE)
+    if (BMI088_TransferFailed() || res != BMI088_ACC_CHIP_ID_VALUE)
     {
         LOGERROR("[bmi088] Can not read bmi088 acc chip id");
         return BMI088_NO_SENSOR;
@@ -277,6 +278,8 @@ uint8_t bmi088_accel_init(void)
         BMI088_accel_read_single_reg(BMI088_Accel_Init_Table[write_reg_num][0], res);
         DWT_Delay(0.001);
 
+        if (BMI088_TransferFailed())
+            return BMI088_NO_SENSOR;
         if (res != BMI088_Accel_Init_Table[write_reg_num][1])
             return BMI088_Accel_Init_Table[write_reg_num][2];
     }
@@ -285,6 +288,8 @@ uint8_t bmi088_accel_init(void)
 
 uint8_t bmi088_gyro_init(void)
 {
+    uint8_t res = 0;
+    uint8_t write_reg_num = 0;
     // check commiunication
     BMI088_gyro_read_single_reg(BMI088_GYRO_CHIP_ID, res);
     DWT_Delay(0.001);
@@ -302,7 +307,7 @@ uint8_t bmi088_gyro_init(void)
     DWT_Delay(0.001);
 
     // check the "who am I"
-    if (res != BMI088_GYRO_CHIP_ID_VALUE)
+    if (BMI088_TransferFailed() || res != BMI088_GYRO_CHIP_ID_VALUE)
     {
         LOGERROR("[bmi088] Can not read bmi088 gyro chip id");
         return BMI088_NO_SENSOR;
@@ -318,6 +323,8 @@ uint8_t bmi088_gyro_init(void)
         BMI088_gyro_read_single_reg(BMI088_Gyro_Init_Table[write_reg_num][0], res);
         DWT_Delay(0.001);
 
+        if (BMI088_TransferFailed())
+            return BMI088_NO_SENSOR;
         if (res != BMI088_Gyro_Init_Table[write_reg_num][1])
             return BMI088_Gyro_Init_Table[write_reg_num][2];
     }
@@ -325,58 +332,89 @@ uint8_t bmi088_gyro_init(void)
     return BMI088_NO_ERROR;
 }
 
-void BMI088_Read(IMU_Data_t *bmi088)
+uint8_t BMI088_Read(IMU_Data_t *bmi088)
 {
-    static uint8_t buf[8] = {0};
-    static int16_t bmi088_raw_temp;
+    uint8_t buf[8] = {0};
+    uint8_t accel_id = 0;
+    int16_t bmi088_raw_temp;
+    float accel[3];
+    float gyro[3];
+    float temperature;
 
-    BMI088_SPI_Read_OK = 1;
-    uint8_t accel_id;
+    if (bmi088 == NULL)
+    {
+        read_valid = 0;
+        return 0;
+    }
+
+    BMI088_BeginTransfer();
+
+    // 运行期同时校验加速度计与陀螺仪 Chip ID，避免器件异常掉线/复位时读取全 0/FF 伪数据。
     BMI088_accel_read_single_reg(BMI088_ACC_CHIP_ID, accel_id);
-    read_valid = accel_id == BMI088_ACC_CHIP_ID_VALUE;
-    BMI088_accel_read_muli_reg(BMI088_ACCEL_XOUT_L, buf, 6);
+    if (BMI088_TransferFailed() || accel_id != BMI088_ACC_CHIP_ID_VALUE)
+    {
+        read_valid = 0;
+        return 0;
+    }
 
-    bmi088_raw_temp = (int16_t)((buf[1]) << 8) | buf[0];
-    bmi088->Accel[0] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
-    bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
-    bmi088->Accel[1] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
-    bmi088_raw_temp = (int16_t)((buf[5]) << 8) | buf[4];
-    bmi088->Accel[2] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
+    BMI088_accel_read_muli_reg(BMI088_ACCEL_XOUT_L, buf, 6);
+    if (BMI088_TransferFailed())
+    {
+        read_valid = 0;
+        return 0;
+    }
+
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[1] << 8) | buf[0]);
+    accel[0] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[3] << 8) | buf[2]);
+    accel[1] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[5] << 8) | buf[4]);
+    accel[2] = bmi088_raw_temp * BMI088_ACCEL_SEN * bmi088->AccelScale;
 
     BMI088_gyro_read_muli_reg(BMI088_GYRO_CHIP_ID, buf, 8);
-    read_valid = read_valid && buf[0] == BMI088_GYRO_CHIP_ID_VALUE;
-    if (buf[0] == BMI088_GYRO_CHIP_ID_VALUE)
+    if (BMI088_TransferFailed() || buf[0] != BMI088_GYRO_CHIP_ID_VALUE)
     {
-        if (caliOffset)
-        {
-            bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
-            bmi088->Gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN - bmi088->GyroOffset[0];
-            bmi088_raw_temp = (int16_t)((buf[5]) << 8) | buf[4];
-            bmi088->Gyro[1] = bmi088_raw_temp * BMI088_GYRO_SEN - bmi088->GyroOffset[1];
-            bmi088_raw_temp = (int16_t)((buf[7]) << 8) | buf[6];
-            bmi088->Gyro[2] = bmi088_raw_temp * BMI088_GYRO_SEN - bmi088->GyroOffset[2];
-        }
-        else
-        {
-            bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
-            bmi088->Gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN;
-            bmi088_raw_temp = (int16_t)((buf[5]) << 8) | buf[4];
-            bmi088->Gyro[1] = bmi088_raw_temp * BMI088_GYRO_SEN;
-            bmi088_raw_temp = (int16_t)((buf[7]) << 8) | buf[6];
-            bmi088->Gyro[2] = bmi088_raw_temp * BMI088_GYRO_SEN;
-        }
+        read_valid = 0;
+        return 0;
     }
+
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[3] << 8) | buf[2]);
+    gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN - (caliOffset ? bmi088->GyroOffset[0] : 0.0f);
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[5] << 8) | buf[4]);
+    gyro[1] = bmi088_raw_temp * BMI088_GYRO_SEN - (caliOffset ? bmi088->GyroOffset[1] : 0.0f);
+    bmi088_raw_temp = (int16_t)(((uint16_t)buf[7] << 8) | buf[6]);
+    gyro[2] = bmi088_raw_temp * BMI088_GYRO_SEN - (caliOffset ? bmi088->GyroOffset[2] : 0.0f);
+
     BMI088_accel_read_muli_reg(BMI088_TEMP_M, buf, 2);
+    if (BMI088_TransferFailed())
+    {
+        read_valid = 0;
+        return 0;
+    }
 
     bmi088_raw_temp = (int16_t)((buf[0] << 3) | (buf[1] >> 5));
-
     if (bmi088_raw_temp > 1023)
-    {
         bmi088_raw_temp -= 2048;
+    temperature = bmi088_raw_temp * BMI088_TEMP_FACTOR + BMI088_TEMP_OFFSET;
+
+    if (!isfinite(accel[0]) || !isfinite(accel[1]) || !isfinite(accel[2]) ||
+        !isfinite(gyro[0]) || !isfinite(gyro[1]) || !isfinite(gyro[2]) ||
+        !isfinite(temperature))
+    {
+        read_valid = 0;
+        return 0;
     }
 
-    bmi088->Temperature = bmi088_raw_temp * BMI088_TEMP_FACTOR + BMI088_TEMP_OFFSET;
-    read_valid = read_valid && BMI088_SPI_Read_OK;
+    // 所有传感器通道校验通过后再统一提交，避免半帧或坏数据污染缓存。
+    bmi088->Accel[0] = accel[0];
+    bmi088->Accel[1] = accel[1];
+    bmi088->Accel[2] = accel[2];
+    bmi088->Gyro[0] = gyro[0];
+    bmi088->Gyro[1] = gyro[1];
+    bmi088->Gyro[2] = gyro[2];
+    bmi088->Temperature = temperature;
+    read_valid = 1;
+    return 1;
 }
 
 #if defined(BMI088_USE_SPI)

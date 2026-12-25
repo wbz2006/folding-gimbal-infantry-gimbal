@@ -54,6 +54,10 @@ for module in (2, 3):
         fold_config + ['-DTEST_VTX_CONTROL', '-DVTX_MODULE_TYPE='+str(module)])
 run('daemon', [ROOT/'tests/daemon_test.c', ROOT/'modules/daemon/daemon.c'])
 run('imu_calibration', [ROOT/'tests/imu_calibration_test.c'])
+run('imu_ekf', [ROOT/'tests/imu_ekf_test.c', ROOT/'modules/imu/BMI088driver.c',
+                ROOT/'modules/algorithm/kalman_filter.c', ROOT/'modules/algorithm/QuaternionEKF.c',
+                ROOT/'modules/algorithm/user_lib.c', ROOT/'modules/algorithm/controller.c'],
+    ['-I'+str(ROOT/'tests/imu_stubs')])
 run('heat_control', [ROOT/'tests/heat_control_test.c', ROOT/'modules/heat_control/heat_control.c',
                      ROOT/'modules/message_center/message_center.c'])
 run('referee_heat', [ROOT/'tests/referee_heat_test.c', CHASSIS/'modules/referee/crc_ref.c',

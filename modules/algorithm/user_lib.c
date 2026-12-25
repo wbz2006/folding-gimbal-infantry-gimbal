@@ -26,35 +26,17 @@
 void *zmalloc(size_t size)
 {
     void *ptr = malloc(size);
-    memset(ptr, 0, size);
+    if (ptr != NULL)
+        memset(ptr, 0, size);
     return ptr;
 }
 
-// 快速开方
+// 开方（直接使用浮点标准库/硬件 VSQRT，避免手写牛顿迭代在极小或极大值发散）
 float Sqrt(float x)
 {
-    float y;
-    float delta;
-    float maxError;
-
-    if (x <= 0)
-    {
-        return 0;
-    }
-
-    // initial guess
-    y = x / 2;
-
-    // refine
-    maxError = x * 0.001f;
-
-    do
-    {
-        delta = (y * y) - x;
-        y -= delta / (2 * y);
-    } while (delta > maxError || delta < -maxError);
-
-    return y;
+    if (!isfinite(x) || x <= 0.0f)
+        return 0.0f;
+    return sqrtf(x);
 }
 
 // 绝对值限制
@@ -97,6 +79,8 @@ float float_deadband(float Value, float minValue, float maxValue)
 // 限幅函数
 float float_constrain(float Value, float minValue, float maxValue)
 {
+    if (!isfinite(Value))
+        return (minValue <= 0.0f && maxValue >= 0.0f) ? 0.0f : minValue;
     if (Value < minValue)
         return minValue;
     else if (Value > maxValue)
@@ -119,28 +103,16 @@ int16_t int16_constrain(int16_t Value, int16_t minValue, int16_t maxValue)
 // 循环限幅函数
 float loop_float_constrain(float Input, float minValue, float maxValue)
 {
-    if (maxValue < minValue)
+    if (!isfinite(Input) || !isfinite(minValue) || !isfinite(maxValue) || maxValue <= minValue)
     {
-        return Input;
+        return minValue;
     }
 
-    if (Input > maxValue)
-    {
-        float len = maxValue - minValue;
-        while (Input > maxValue)
-        {
-            Input -= len;
-        }
-    }
-    else if (Input < minValue)
-    {
-        float len = maxValue - minValue;
-        while (Input < minValue)
-        {
-            Input += len;
-        }
-    }
-    return Input;
+    float len = maxValue - minValue;
+    float offset = fmodf(Input - minValue, len);
+    if (offset < 0.0f)
+        offset += len;
+    return minValue + offset;
 }
 
 // 弧度格式化为-PI~PI
@@ -158,19 +130,19 @@ float theta_format(float Ang)
 
 int float_rounding(float raw)
 {
-    static int integer;
-    static float decimal;
-    integer = (int)raw;
-    decimal = raw - integer;
-    if (decimal > 0.5f)
-        integer++;
-    return integer;
+    if (!isfinite(raw))
+        return 0;
+    return (raw >= 0.0f) ? (int)(raw + 0.5f) : (int)(raw - 0.5f);
 }
 
 // 三维向量归一化
 float *Norm3d(float *v)
 {
+    if (v == NULL)
+        return NULL;
     float len = Sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!isfinite(len) || len <= 1e-12f)
+        return v;
     v[0] /= len;
     v[1] /= len;
     v[2] /= len;
@@ -200,15 +172,17 @@ float Dot3d(float *v1, float *v2)
 // 均值滤波,删除buffer中的最后一个元素,填入新的元素并求平均值
 float AverageFilter(float new_data, float *buf, uint8_t len)
 {
-    float sum = 0;
-    for (uint8_t i = 0; i < len - 1; i++)
+    if (buf == NULL || len == 0)
+        return new_data;
+    float sum = 0.0f;
+    for (uint8_t i = 0; i < (uint8_t)(len - 1); i++)
     {
         buf[i] = buf[i + 1];
         sum += buf[i];
     }
     buf[len - 1] = new_data;
     sum += new_data;
-    return sum / len;
+    return sum / (float)len;
 }
 
 void MatInit(mat *m, uint8_t row, uint8_t col)

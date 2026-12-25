@@ -11,9 +11,15 @@
 #include <string.h>
 
 // 目标位置：上 pitch 使用 IMU 角度(deg)，下 pitch 使用电机位置(rad)。
+#ifndef GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG
 #define GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG     (0.0f)
+#endif
+#ifndef GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD
 #define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.12f)
+#endif
+#ifndef GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD
 #define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.13f)
+#endif
 
 // MIT 参数：下 pitch参数
 #define GIMBAL_LOWER_PITCH_MIT_KP              (100.0f)
@@ -405,9 +411,10 @@ void GimbalTask(void)
     const bool enable_requested = command_valid &&
         gimbal_feedback_data.action_fault_flags == GIMBAL_ACTION_FAULT_NONE &&
         gimbal_cmd_recv.gimbal_mode == GIMBAL_IMU_MODE;
+    // 运行中 IMU 离线/冻结同样必须停机保护（不置动作故障锁存，IMU 恢复在线后自动恢复控制）。
     bool control_allowed = enable_requested &&
                            (fault->motor_offline_flags & required_motor_flags) == 0 &&
-                           (fault->imu_fault_flags & APP_IMU_FAULT_DATA_INVALID) == 0;
+                           fault->imu_fault_flags == APP_IMU_FAULT_NONE;
 
     if (control_allowed)
     {

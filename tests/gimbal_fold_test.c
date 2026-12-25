@@ -901,13 +901,17 @@ static void reversals_faults_and_stop(void)
     const uint32_t start = fold_ctrl.action_start;
     for (int i = 0; i < 10; ++i) live_translation(i);
     assert(fold_ctrl.action_start == start);
+    // 运行期 IMU 离线必须保护性停机（不置动作锁存），恢复在线后自动恢复控制。
     imu_online = 0;
     step();
+    stopped();
     assert(gimbal_feedback_data.fault.imu_fault_flags & APP_IMU_FAULT_OFFLINE);
     assert(gimbal_feedback_data.action_fault_flags == GIMBAL_ACTION_FAULT_NONE);
-    assert(fold_ctrl.active);
     imu_online = 1;
-    now_ms = start + GIMBAL_ACTION_TIMEOUT_MS;
+    step();
+    assert(fold_ctrl.active);
+    const uint32_t timeout_start = fold_ctrl.action_start;
+    now_ms = timeout_start + GIMBAL_ACTION_TIMEOUT_MS;
     step();
     stopped();
     assert(gimbal_feedback_data.action_fault_flags & GIMBAL_ACTION_FAULT_TIMEOUT);

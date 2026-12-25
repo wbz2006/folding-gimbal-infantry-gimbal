@@ -65,9 +65,14 @@ __attribute__((noreturn)) void StartINSTASK(void const *argument)
 {
     static float ins_start;
     static float ins_dt;
-    // 初始化和校准期间允许同优先级控制任务运行并反馈 IMU 故障。
+    // 初始化和校准期间允许同优先级控制任务运行并反馈 IMU 故障；失败时温和退避重试。
     osThreadSetPriority(osThreadGetId(), osPriorityNormal);
-    INS_Init();
+    while (!INS_IsInitialized())
+    {
+        INS_Init();
+        if (!INS_IsInitialized())
+            osDelay(500);
+    }
     osThreadSetPriority(osThreadGetId(), osPriorityAboveNormal);
     LOGINFO("[freeRTOS] INS Task Start");
     for (;;)
