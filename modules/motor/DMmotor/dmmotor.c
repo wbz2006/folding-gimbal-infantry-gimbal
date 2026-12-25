@@ -86,12 +86,9 @@ static void DMMotorSetMode(DMMotor_Mode_e cmd, DMMotorInstance *motor)
 static void DMMotorUpdateControlPosition(DMMotorInstance *motor)
 {
     float position = motor->measure.position;
-    if (motor->position_center_enabled)
+    if (motor->position_center_enabled && isfinite(position) && isfinite(motor->position_center))
     {
-        while (position - motor->position_center > PI)
-            position -= PI2;
-        while (position - motor->position_center < -PI)
-            position += PI2;
+        position = motor->position_center + remainderf(position - motor->position_center, PI2);
     }
     motor->measure.control_position = position;
 }
@@ -309,7 +306,10 @@ static void DMMotorSendMIT(
 {
     if (motor == NULL || motor->motor_can_instace == NULL)
         return;
-    if (motor->stop_flag == MOTOR_STOP)
+    // 任一控制量为 NaN/Inf 时强制发全零安全帧，防止 float_to_uint 转为 0 输出负满载力矩。
+    if (motor->stop_flag == MOTOR_STOP ||
+        !isfinite(position_des) || !isfinite(velocity_des) ||
+        !isfinite(kp) || !isfinite(kd) || !isfinite(torque_des))
     {
         position_des = 0.0f;
         velocity_des = 0.0f;

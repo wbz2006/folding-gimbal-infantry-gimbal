@@ -1,6 +1,7 @@
 #include "bsp_pwm.h"
 #include "buzzer.h"
 #include "bsp_dwt.h"
+#include <stdlib.h>
 #include "string.h"
 
 static PWMInstance *buzzer;
@@ -24,10 +25,11 @@ void BuzzerInit()
 
 BuzzzerInstance *BuzzerRegister(Buzzer_config_s *config)
 {
-    if (config->alarm_level > BUZZER_DEVICE_CNT) // 超过最大实例数,考虑增加或查看是否有内存泄漏
-        while (1)
-            ;
+    if (config == NULL || config->alarm_level >= BUZZER_DEVICE_CNT)
+        return NULL;
     BuzzzerInstance *buzzer_temp = (BuzzzerInstance *)malloc(sizeof(BuzzzerInstance));
+    if (buzzer_temp == NULL)
+        return NULL;
     memset(buzzer_temp, 0, sizeof(BuzzzerInstance));
 
     buzzer_temp->alarm_level = config->alarm_level;
@@ -39,27 +41,29 @@ BuzzzerInstance *BuzzerRegister(Buzzer_config_s *config)
     return buzzer_temp;
 }
 
-void AlarmSetStatus(BuzzzerInstance *buzzer, AlarmState_e state)
+void AlarmSetStatus(BuzzzerInstance *buzzer_ins, AlarmState_e state)
 {
-    buzzer->alarm_state = state;
+    if (buzzer_ins == NULL)
+        return;
+    buzzer_ins->alarm_state = state;
 }
 
 void BuzzerTask()
 {
-    BuzzzerInstance *buzz;
+    if (buzzer == NULL)
+        return;
+
+    uint8_t alarm_active = 0;
     for (size_t i = 0; i < BUZZER_DEVICE_CNT; ++i)
     {
-        buzz = buzzer_list[i];
-        if (buzz->alarm_level > ALARM_LEVEL_LOW)
-        {
+        BuzzzerInstance *buzz = buzzer_list[i];
+        if (buzz == NULL)
             continue;
-        }
-        if (buzz->alarm_state == ALARM_OFF)
+        if (buzz->alarm_level > ALARM_LEVEL_LOW)
+            continue;
+        if (buzz->alarm_state != ALARM_OFF)
         {
-            PWMSetDutyRatio(buzzer, 0);
-        }
-        else
-        {
+            alarm_active = 1;
             PWMSetDutyRatio(buzzer, buzz->loudness);
             switch (buzz->octave)
             {
@@ -90,4 +94,6 @@ void BuzzerTask()
             break;
         }
     }
+    if (!alarm_active)
+        PWMSetDutyRatio(buzzer, 0);
 }

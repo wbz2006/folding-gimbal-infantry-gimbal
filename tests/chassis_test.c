@@ -47,6 +47,7 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     assert(config->can_init_config.tx_id == motor_ids[i]);
     DJIMotorInstance *m = &motors[i++];
     m->motor_settings = config->controller_setting_init_config;
+    m->motor_controller.current_feedforward_ptr = config->controller_param_init_config.current_feedforward_ptr;
     Daemon_Init_Config_s daemon_config = {.reload_count = 2, .require_first_reload = 1};
     m->daemon = DaemonRegister(&daemon_config);
     DaemonReload(m->daemon); // 测试夹具表示已收到有效电机反馈

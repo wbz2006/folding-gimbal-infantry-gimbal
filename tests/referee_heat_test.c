@@ -117,12 +117,24 @@ int main(void)
     assert(RefereeHeatDataValid());
     now_ms = 901;
     assert(!RefereeHeatDataValid());
-    uint8_t legacy_status[27] = {0};
-    unsigned bad_length = Frame(ID_game_robot_state, legacy_status, sizeof(legacy_status), bad_frame);
+    // 非法长度（26B 既非 V1.9.0 13B 也非 legacy 27B）必须拒收且不喂狗。
+    uint8_t wrong_len_status[26] = {0};
+    unsigned bad_length = Frame(ID_game_robot_state, wrong_len_status, sizeof(wrong_len_status), bad_frame);
     referee_daemon->temp_count = 1;
     Receive(bad_frame, bad_length);
     assert(referee_daemon->temp_count == 1);
     assert(!RefereeHeatDataValid());
+    // 兼容 legacy 27B 状态帧：应正确解析并刷新新鲜度。
+    uint8_t legacy_status[27] = {0};
+    legacy_status[0] = 3;
+    legacy_status[1] = 2;
+    legacy_status[6] = 0x2c; legacy_status[7] = 1;  // cooling_rate = 300
+    legacy_status[8] = 0xf4; legacy_status[9] = 1;  // cooling_limit = 500
+    unsigned legacy_len = Frame(ID_game_robot_state, legacy_status, sizeof(legacy_status), bad_frame);
+    Receive(bad_frame, legacy_len);
+    assert(RefereeHeatDataValid());
+    assert(info->GameRobotState.shooter_id1_17mm_cooling_rate == 300);
+    assert(info->GameRobotState.shooter_id1_17mm_cooling_limit == 500);
     now_ms = 902;
     Receive(status_frame, status_length);
     assert(RefereeHeatDataValid());
@@ -135,11 +147,22 @@ int main(void)
     now_ms = 1200;
     Receive(status_frame, status_length);
     assert(!RefereeHeatDataValid());
-    uint8_t legacy_heat[14] = {0};
-    bad_length = Frame(ID_power_heat_data, legacy_heat, sizeof(legacy_heat), bad_frame);
+    // 非法长度（15B 既非 V1.9.0 16B 也非 legacy 14B）必须拒收。
+    uint8_t wrong_len_heat[15] = {0};
+    bad_length = Frame(ID_power_heat_data, wrong_len_heat, sizeof(wrong_len_heat), bad_frame);
     Receive(bad_frame, bad_length);
     assert(!RefereeHeatDataValid());
-    now_ms = 1202;
+    // 兼容 legacy 14B 热量帧。
+    uint8_t legacy_heat[14] = {0};
+    legacy_heat[10] = 0x0e; legacy_heat[11] = 1; // shooter_heat0 = 270
+    legacy_len = Frame(ID_power_heat_data, legacy_heat, sizeof(legacy_heat), bad_frame);
+    Receive(bad_frame, legacy_len);
+    assert(RefereeHeatDataValid());
+    assert(info->PowerHeatData.shooter_heat0 == 270);
+    now_ms = 1501;
+    Receive(status_frame, status_length);
+    assert(!RefereeHeatDataValid());
+    now_ms = 1502;
     memcpy(bad_frame, heat_frame, heat_length);
     bad_frame[4] ^= 1;
     Receive(bad_frame, heat_length);
@@ -152,9 +175,9 @@ int main(void)
     memcpy(combined + 3 + status_length, heat_frame, heat_length);
     Receive(combined, 3 + status_length + heat_length);
     assert(RefereeHeatDataValid());
-    now_ms = 1502;
-    Receive(status_frame, 8);
     now_ms = 1802;
+    Receive(status_frame, 8);
+    now_ms = 2102;
     Receive(status_frame + 8, status_length - 8);
     assert(!RefereeHeatDataValid());
     Receive(combined, sizeof(combined));

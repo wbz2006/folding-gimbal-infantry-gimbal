@@ -167,8 +167,9 @@ static void DecodeDJIMotor(CANInstance *_instance)
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
 
     // 解析数据并对电流和速度进行滤波,电机的反馈报文具体格式见电机说明手册
-    measure->last_ecd = measure->ecd;
-    measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
+    uint16_t raw_ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
+    measure->last_ecd = DaemonHasReloaded(motor->daemon) ? measure->ecd : raw_ecd;
+    measure->ecd = raw_ecd;
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;
     measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
                          RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));
@@ -318,7 +319,7 @@ void DJIMotorControl()
         // 计算位置环,只有启用位置环且外层闭环为位置时会计算速度环输出
         if ((motor_setting->close_loop_type & ANGLE_LOOP) && motor_setting->outer_loop_type == ANGLE_LOOP)
         {
-            if (motor_setting->angle_feedback_source == OTHER_FEED)
+            if (motor_setting->angle_feedback_source == OTHER_FEED && motor_controller->other_angle_feedback_ptr != NULL)
                 pid_measure = *motor_controller->other_angle_feedback_ptr;
             else
                 pid_measure = measure->total_angle; // MOTOR_FEED,对total angle闭环,防止在边界处出现突跃
@@ -329,10 +330,10 @@ void DJIMotorControl()
         // 计算速度环,(外层闭环为速度或位置)且(启用速度环)时会计算速度环
         if ((motor_setting->close_loop_type & SPEED_LOOP) && (motor_setting->outer_loop_type & (ANGLE_LOOP | SPEED_LOOP)))
         {
-            if (motor_setting->feedforward_flag & SPEED_FEEDFORWARD)
+            if ((motor_setting->feedforward_flag & SPEED_FEEDFORWARD) && motor_controller->speed_feedforward_ptr != NULL)
                 pid_ref += *motor_controller->speed_feedforward_ptr;
 
-            if (motor_setting->speed_feedback_source == OTHER_FEED)
+            if (motor_setting->speed_feedback_source == OTHER_FEED && motor_controller->other_speed_feedback_ptr != NULL)
                 pid_measure = *motor_controller->other_speed_feedback_ptr;
             else // MOTOR_FEED
                 pid_measure = measure->speed_aps;
@@ -341,7 +342,7 @@ void DJIMotorControl()
         }
 
         // 计算电流环,目前只要启用了电流环就计算,不管外层闭环是什么,并且电流只有电机自身传感器的反馈
-        if (motor_setting->feedforward_flag & CURRENT_FEEDFORWARD)
+        if ((motor_setting->feedforward_flag & CURRENT_FEEDFORWARD) && motor_controller->current_feedforward_ptr != NULL)
             pid_ref += *motor_controller->current_feedforward_ptr;
         if (motor_setting->close_loop_type & CURRENT_LOOP)
         {
@@ -351,12 +352,24 @@ void DJIMotorControl()
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 
+        float output_limit = 16384.0f;
+        if (motor->motor_type == M2006)
+            output_limit = 10000.0f;
+        else if (motor->motor_type == GM6020)
+            output_limit = 30000.0f;
+        if (!isfinite(pid_ref))
+            pid_ref = 0.0f;
+        else if (pid_ref > output_limit)
+            pid_ref = output_limit;
+        else if (pid_ref < -output_limit)
+            pid_ref = -output_limit;
+
         // 获取最终输出
         set = (int16_t)pid_ref;
 
-        // 分组填入发送数据
-        sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);         // 低八位
-        sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff); // 高八位
+        // 分组填入发送数据（大端序：高八位在前、低八位在后）
+        sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8);
+        sender_assignment[group].tx_buff[2 * num + 1] = (uint8_t)(set & 0x00ff);
 
     }
 

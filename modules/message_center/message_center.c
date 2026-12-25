@@ -1,4 +1,5 @@
 #include "message_center.h"
+#include "main.h"
 #include "stdlib.h"
 #include "string.h"
 #include "bsp_log.h"
@@ -83,35 +84,42 @@ Subscriber_t *SubRegister(char *name, uint8_t data_len)
 /* 如果队列为空,会返回0;成功获取数据,返回1;后续可以做更多的修改,比如剩余消息数目等 */
 uint8_t SubGetMessage(Subscriber_t *sub, void *data_ptr)
 {
+    if (sub == NULL || data_ptr == NULL)
+        return 0;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     if (sub->temp_size == 0)
     {
+        __set_PRIMASK(primask);
         return 0;
     }
     memcpy(data_ptr, sub->queue[sub->front_idx], sub->data_len);
     sub->front_idx = (sub->front_idx + 1U) % QUEUE_SIZE; // 队列头索引增加
-    sub->temp_size--;                                 // pop一个数据,长度减1
+    sub->temp_size--;                                    // pop一个数据,长度减1
+    __set_PRIMASK(primask);
     return 1;
 }
 
 uint8_t PubPushMessage(Publisher_t *pub, void *data_ptr)
 {
-    static Subscriber_t *iter;
-    iter = pub->first_subs; // iter作为订阅者指针,遍历订阅该话题的所有订阅者;如果为空说明遍历结束
-    // 遍历订阅了当前话题的所有订阅者,依次填入最新消息
+    if (pub == NULL || data_ptr == NULL)
+        return 0;
+    Subscriber_t *iter = pub->first_subs;
     while (iter)
     {
-        if (iter->temp_size == QUEUE_SIZE) // 如果队列已满,则需要删除最老的数据(头部),再填入
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (iter->temp_size == QUEUE_SIZE)
         {
-            // 队列头索引前移动,相当于抛弃前一个位置的数据,被抛弃的位置稍后会被写入新的数据
-            iter->front_idx = (iter->front_idx + 1) % QUEUE_SIZE;
-            iter->temp_size--; // 相当于出队,size-1
+            iter->front_idx = (iter->front_idx + 1U) % QUEUE_SIZE;
+            iter->temp_size--;
         }
-        // 将Pub的数据复制到队列的尾部(最新)
         memcpy(iter->queue[iter->back_idx], data_ptr, pub->data_len);
-        iter->back_idx = (iter->back_idx + 1) % QUEUE_SIZE; // 队列尾部前移
-        iter->temp_size++;                                  // 入队,size+1
+        iter->back_idx = (iter->back_idx + 1U) % QUEUE_SIZE;
+        iter->temp_size++;
+        __set_PRIMASK(primask);
 
-        iter = iter->next_subs_queue; // 访问下一个订阅者
+        iter = iter->next_subs_queue;
     }
     return 1;
 }

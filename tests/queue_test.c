@@ -1,6 +1,10 @@
 #include <assert.h>
 #include <stdio.h>
+#include "main.h"
 #include "message_center.h"
+uint32_t __get_PRIMASK(void) { return 0; }
+void __disable_irq(void) {}
+void __set_PRIMASK(uint32_t value) { (void)value; }
 int main(void)
 {
     Subscriber_t *sub = SubRegister("order", sizeof(int));
