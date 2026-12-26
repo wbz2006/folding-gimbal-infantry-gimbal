@@ -70,7 +70,7 @@ run('shoot', [ROOT/'tests/shoot_test.c', ROOT/'modules/message_center/message_ce
               ROOT/'modules/motor/DJImotor/dji_motor.c', ROOT/'modules/algorithm/controller.c',
               ROOT/'modules/algorithm/user_lib.c'])
 run('chassis', [ROOT/'tests/chassis_test.c', ROOT/'modules/algorithm/user_lib.c',
-                ROOT/'modules/daemon/daemon.c'],
+                CHASSIS/'modules/algorithm/controller.c', ROOT/'modules/daemon/daemon.c'],
     ['-DCHASSIS_SOURCE="'+(CHASSIS/'application/chassis/chassis.c').as_posix()+'"'], board=CHASSIS)
 for board, label in [(ROOT, 'gimbal'), (CHASSIS, 'chassis')]:
     run('dji_'+label, [ROOT/'tests/dji_test.c', board/'modules/algorithm/controller.c',
