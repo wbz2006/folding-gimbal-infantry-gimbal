@@ -67,6 +67,20 @@ typedef struct
 } Vision_Ctrl_Output_s;
 
 /**
+ * @brief 云台板内自瞄前馈话题（不放入 robot_def.h，保持双板 24/71B 协议 ABI 零变动）。
+ */
+#define GIMBAL_VISION_FF_TOPIC "gimbal_vision_ff"
+
+typedef struct
+{
+    uint8_t active;
+    float yaw_speed_ff_rad_s;
+    float yaw_acc_ff_rad_s2;
+    float pitch_speed_ff_rad_s;
+    float pitch_acc_ff_rad_s2;
+} Gimbal_Vision_FF_s;
+
+/**
  * @brief 独立无全局状态的自瞄控制解算实例。
  */
 typedef struct

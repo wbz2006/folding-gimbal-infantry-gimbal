@@ -147,6 +147,25 @@ uint8_t INS_GetQuaternionSnapshot(float q_out[4], float gyro_out[3])
     return valid;
 }
 
+uint8_t INS_GetFullSnapshot(attitude_t *att_out, float q_out[4])
+{
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    _Static_assert(offsetof(INS_t, Accel) - offsetof(INS_t, Gyro) == offsetof(attitude_t, Accel),
+                   "INS_t Gyro/Accel layout mismatch with attitude_t");
+    _Static_assert(offsetof(INS_t, YawTotalAngle) - offsetof(INS_t, Gyro) == offsetof(attitude_t, YawTotalAngle),
+                   "INS_t attitude tail layout mismatch with attitude_t");
+#endif
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (att_out != NULL)
+        *att_out = *(const attitude_t *)&INS.Gyro;
+    if (q_out != NULL)
+        memcpy(q_out, INS.q, sizeof(INS.q));
+    uint8_t valid = INS_IsFeedbackValid();
+    __set_PRIMASK(primask);
+    return valid;
+}
+
 attitude_t *INS_Init(void)
 {
     if (INS.init)

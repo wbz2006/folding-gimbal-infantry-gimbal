@@ -2,6 +2,7 @@
 #include "robot_def.h"
 #include "dmmotor.h"
 #include "ins_task.h"
+#include "vision_controller.h"
 #include "message_center.h"
 #include "daemon.h"
 #include "user_lib.h"
@@ -29,6 +30,23 @@
 #define GIMBAL_LOWER_PITCH_MIT_TORQUE_FF_NM    (0.3f)
 /* 2026-12-30 实机静态辨识安全动摩擦基线 Ks_ff=0.13 N*m（配套 Ka=0.0360, Kv=0.0230） */
 #define GIMBAL_YAW_RESISTANCE_FF_NM            (0.13f)
+#define GIMBAL_YAW_FF_KV_NM_PER_RAD_S          (0.0230f)
+#define GIMBAL_YAW_FF_KA_NM_PER_RAD_S2         (0.0360f)
+#define GIMBAL_YAW_FF_KS_SMOOTH_RAD_S          (0.15f)
+#define GIMBAL_YAW_FF_TORQUE_LIMIT_NM          (2.5f)
+#define GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S        (6.0f)
+#define GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S (3.0f)
+
+/* 自瞄测试分支：固定展开态，急停时下 Pitch 在展开位安全窗口内温和斜坡撑住（防止下塌压断 USB 线）。 */
+#ifndef VISION_TEST_FORCE_DEPLOY
+#define VISION_TEST_FORCE_DEPLOY               1U
+#endif
+#ifndef VISION_TEST_HOLD_LOWER_ON_ESTOP
+#define VISION_TEST_HOLD_LOWER_ON_ESTOP        1U
+#endif
+#define GIMBAL_LOWER_ESTOP_ENTER_WINDOW_RAD    (0.12f)
+#define GIMBAL_LOWER_ESTOP_EXIT_WINDOW_RAD     (0.25f)
+#define GIMBAL_LOWER_ESTOP_RAMP_RATE_RAD_S     (0.25f)
 
 // 到位位置误差限值。
 #define GIMBAL_UPPER_PITCH_TOLERANCE_DEG      2.0f
@@ -71,6 +89,9 @@ typedef struct
     float yaw_center_target_deg;
     float yaw_center_ref_deg;
     float lower_ref;
+    bool estop_lower_holding;
+    float estop_lower_ref;
+    uint32_t estop_last_run;
     uint32_t action_start;
     uint32_t last_run;
     StableTimer upper_stable;
@@ -84,13 +105,21 @@ static DMMotorInstance *upper_pitch_motor;
 static DMMotorInstance *lower_pitch_motor;
 static Publisher_t *gimbal_pub;
 static Subscriber_t *gimbal_sub;
+static Subscriber_t *gimbal_vision_ff_sub;
 static DaemonInstance *gimbal_cmd_daemon;
 static Gimbal_Upload_Data_s gimbal_feedback_data;
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;
+static Gimbal_Vision_FF_s gimbal_vision_ff_recv;
 static float yaw_torque_feedforward;
+static float yaw_speed_feedforward;
+static float upper_pitch_speed_feedforward;
 
 static GimbalFoldCtrl_s fold_ctrl = {
+#if VISION_TEST_FORCE_DEPLOY
+    .state = GIMBAL_UNFOLDING,
+#else
     .state = GIMBAL_FOLDING,
+#endif
     .step = FOLD_STEP_LEVEL_UPPER_PITCH,
 };
 
@@ -319,6 +348,7 @@ void GimbalInit(void)
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->YawTotalAngle,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[2],
+            .speed_feedforward_ptr = &yaw_speed_feedforward,
             .current_feedforward_ptr = &yaw_torque_feedforward,
         },
         .controller_setting_init_config = {
@@ -326,7 +356,7 @@ void GimbalInit(void)
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
-            .feedforward_flag = CURRENT_FEEDFORWARD,
+            .feedforward_flag = SPEED_FEEDFORWARD | CURRENT_FEEDFORWARD,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
         .motor_type = DM4310,
@@ -359,12 +389,14 @@ void GimbalInit(void)
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->Pitch,
             .other_speed_feedback_ptr = &gimbal_IMU_data->Gyro[0],
+            .speed_feedforward_ptr = &upper_pitch_speed_feedforward,
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
             .speed_feedback_source = OTHER_FEED,
             .outer_loop_type = ANGLE_LOOP,
             .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .feedforward_flag = SPEED_FEEDFORWARD,
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
         .motor_type = DM4310,
@@ -391,6 +423,7 @@ void GimbalInit(void)
 
     gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     gimbal_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
+    gimbal_vision_ff_sub = SubRegister(GIMBAL_VISION_FF_TOPIC, sizeof(Gimbal_Vision_FF_s));
 
     Daemon_Init_Config_s cmd_daemon_config = {
         .reload_count = DAEMON_COUNT_FROM_MS(APP_COMMAND_TIMEOUT_MS),
@@ -398,14 +431,29 @@ void GimbalInit(void)
     };
     gimbal_cmd_daemon = DaemonRegister(&cmd_daemon_config);
 
+    yaw_speed_feedforward = 0.0f;
+    upper_pitch_speed_feedforward = 0.0f;
+    yaw_torque_feedforward = 0.0f;
+    memset(&gimbal_vision_ff_recv, 0, sizeof(gimbal_vision_ff_recv));
+    fold_ctrl.estop_lower_holding = false;
+    fold_ctrl.estop_lower_ref = GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD;
+    fold_ctrl.estop_last_run = HAL_GetTick();
+#if VISION_TEST_FORCE_DEPLOY
+    gimbal_cmd_recv.request_mode = GIMBAL_REQUEST_DEPLOY;
+    fold_ctrl.state = GIMBAL_UNFOLDING;
+    gimbal_feedback_data.fold_state = GIMBAL_UNFOLDING;
+#else
     gimbal_cmd_recv.request_mode = GIMBAL_REQUEST_FOLD;
     gimbal_feedback_data.fold_state = GIMBAL_FOLDING;
+#endif
 }
 
 void GimbalTask(void)
 {
     const uint32_t now = HAL_GetTick();
     const bool command_received = SubGetMessage(gimbal_sub, &gimbal_cmd_recv);
+    if (!SubGetMessage(gimbal_vision_ff_sub, &gimbal_vision_ff_recv))
+        memset(&gimbal_vision_ff_recv, 0, sizeof(gimbal_vision_ff_recv));
     const bool command_fields_valid =
         isfinite(gimbal_cmd_recv.yaw) && isfinite(gimbal_cmd_recv.pitch) &&
         (gimbal_cmd_recv.gimbal_mode == GIMBAL_IMU_MODE ||
@@ -457,9 +505,11 @@ void GimbalTask(void)
 
     if (control_allowed)
     {
+        fold_ctrl.estop_lower_holding = false;
+        fold_ctrl.estop_last_run = now;
         const float yaw_speed = gimbal_IMU_data->Gyro[2];
-        // 沿当前旋转方向补偿阻力，静止时不施加前馈力矩。
-        yaw_torque_feedforward = yaw_speed > GIMBAL_YAW_STABLE_SPEED_RAD_S ?
+        // 沿当前旋转方向补偿阻力，静止时不施加前馈力矩；先在局部变量收敛再单次写入防 1kHz 读取中间态。
+        float next_yaw_torque_ff = yaw_speed > GIMBAL_YAW_STABLE_SPEED_RAD_S ?
             GIMBAL_YAW_RESISTANCE_FF_NM :
             yaw_speed < -GIMBAL_YAW_STABLE_SPEED_RAD_S ?
                 -GIMBAL_YAW_RESISTANCE_FF_NM : 0.0f;
@@ -469,13 +519,23 @@ void GimbalTask(void)
         DMMotorEnable(upper_pitch_motor);
 
         if (fold_ctrl.state == GIMBAL_FOLDING)
+        {
+            yaw_speed_feedforward = 0.0f;
+            upper_pitch_speed_feedforward = 0.0f;
             RunTransition(now, GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD,
                           LOWER_PITCH_FOLD, GIMBAL_FOLDED, true);
+        }
         else if (fold_ctrl.state == GIMBAL_UNFOLDING)
+        {
+            yaw_speed_feedforward = 0.0f;
+            upper_pitch_speed_feedforward = 0.0f;
             RunTransition(now, GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD,
                           LOWER_PITCH_DEPLOY, GIMBAL_DEPLOYED, false);
+        }
         else if (fold_ctrl.state == GIMBAL_FOLDED)
         {
+            yaw_speed_feedforward = 0.0f;
+            upper_pitch_speed_feedforward = 0.0f;
             HoldYawCenter(now);
             DMMotorEnable(upper_pitch_motor);
             DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
@@ -486,6 +546,29 @@ void GimbalTask(void)
         else
         {
             fold_ctrl.yaw_center_tracking = false;
+            if (gimbal_vision_ff_recv.active &&
+                isfinite(gimbal_vision_ff_recv.yaw_speed_ff_rad_s) &&
+                isfinite(gimbal_vision_ff_recv.yaw_acc_ff_rad_s2) &&
+                isfinite(gimbal_vision_ff_recv.pitch_speed_ff_rad_s))
+            {
+                yaw_speed_feedforward = float_constrain(
+                    gimbal_vision_ff_recv.yaw_speed_ff_rad_s,
+                    -GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S, GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S);
+                upper_pitch_speed_feedforward = float_constrain(
+                    gimbal_vision_ff_recv.pitch_speed_ff_rad_s,
+                    -GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S, GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S);
+                next_yaw_torque_ff = float_constrain(
+                    GIMBAL_YAW_FF_KV_NM_PER_RAD_S * yaw_speed_feedforward +
+                        GIMBAL_YAW_FF_KA_NM_PER_RAD_S2 * gimbal_vision_ff_recv.yaw_acc_ff_rad_s2 +
+                        GIMBAL_YAW_RESISTANCE_FF_NM *
+                            tanhf(yaw_speed_feedforward / GIMBAL_YAW_FF_KS_SMOOTH_RAD_S),
+                    -GIMBAL_YAW_FF_TORQUE_LIMIT_NM, GIMBAL_YAW_FF_TORQUE_LIMIT_NM);
+            }
+            else
+            {
+                yaw_speed_feedforward = 0.0f;
+                upper_pitch_speed_feedforward = 0.0f;
+            }
             DMMotorEnable(yaw_motor);
             DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
             DMMotorEnable(upper_pitch_motor);
@@ -493,6 +576,7 @@ void GimbalTask(void)
             SetLowerPitchRef(GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD);
             DMMotorEnable(lower_pitch_motor);
         }
+        yaw_torque_feedforward = next_yaw_torque_ff;
         if (transitioning &&
             (uint32_t)(now - fold_ctrl.action_start) >= GIMBAL_ACTION_TIMEOUT_MS)
         {
@@ -504,13 +588,79 @@ void GimbalTask(void)
 
     if (!control_allowed)
     {
+        yaw_speed_feedforward = 0.0f;
+        upper_pitch_speed_feedforward = 0.0f;
+        yaw_torque_feedforward = 0.0f;
         DMMotorStop(yaw_motor);
-        DMMotorStop(lower_pitch_motor);
         DMMotorStop(upper_pitch_motor);
+#if VISION_TEST_HOLD_LOWER_ON_ESTOP
+        /* 急停时仅在无动作故障、CAN 就绪且未发生 Bus-Off、反馈新鲜、无驱动器故障码(state 为 0/1)
+         * 且位置有限时，按进入/退出滞回窗与温和斜坡维持下 Pitch 展开支撑；首次进入锁存当前位置防甩打手。 */
+        const CANBusStatus *lower_bus =
+            (lower_pitch_motor != NULL && lower_pitch_motor->motor_can_instace != NULL) ?
+                CANGetBusStatus(lower_pitch_motor->motor_can_instace) : NULL;
+        const bool lower_feedback_ok =
+            gimbal_feedback_data.action_fault_flags == GIMBAL_ACTION_FAULT_NONE &&
+            lower_pitch_motor != NULL &&
+            lower_pitch_motor->motor_can_instace != NULL &&
+            CANIsReady(lower_pitch_motor->motor_can_instace) &&
+            lower_bus != NULL &&
+            lower_pitch_motor->feedback_bus_off_count == lower_bus->bus_off_count &&
+            DaemonIsOnline(lower_pitch_motor->motor_daemon) &&
+            (lower_pitch_motor->measure.state == 0U || lower_pitch_motor->measure.state == 1U) &&
+            isfinite(lower_pitch_motor->measure.control_position) &&
+            isfinite(lower_pitch_motor->measure.position);
+        const float lower_err = lower_feedback_ok ?
+            fabsf(lower_pitch_motor->measure.control_position - GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD) :
+            (GIMBAL_LOWER_ESTOP_EXIT_WINDOW_RAD + 1.0f);
+        if (!lower_feedback_ok)
+        {
+            fold_ctrl.estop_lower_holding = false;
+        }
+        else if (!fold_ctrl.estop_lower_holding)
+        {
+            if (lower_err <= GIMBAL_LOWER_ESTOP_ENTER_WINDOW_RAD)
+            {
+                fold_ctrl.estop_lower_holding = true;
+                fold_ctrl.estop_lower_ref = lower_pitch_motor->measure.control_position;
+                fold_ctrl.estop_last_run = now;
+            }
+        }
+        else if (lower_err > GIMBAL_LOWER_ESTOP_EXIT_WINDOW_RAD)
+        {
+            fold_ctrl.estop_lower_holding = false;
+        }
+        else
+        {
+            const float dt = float_constrain(
+                (float)(now - fold_ctrl.estop_last_run) * 0.001f, 0.0f, GIMBAL_REF_MAX_DT_S);
+            fold_ctrl.estop_lower_ref += float_constrain(
+                GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD - fold_ctrl.estop_lower_ref,
+                -GIMBAL_LOWER_ESTOP_RAMP_RATE_RAD_S * dt,
+                GIMBAL_LOWER_ESTOP_RAMP_RATE_RAD_S * dt);
+            fold_ctrl.estop_last_run = now;
+        }
+        if (fold_ctrl.estop_lower_holding)
+        {
+            SetLowerPitchRef(fold_ctrl.estop_lower_ref);
+            DMMotorEnable(lower_pitch_motor);
+        }
+        else
+        {
+            DMMotorStop(lower_pitch_motor);
+        }
+#else
+        fold_ctrl.estop_lower_holding = false;
+        DMMotorStop(lower_pitch_motor);
+#endif
         fold_ctrl.active = false;
         fold_ctrl.yaw_center_tracking = false;
+#if VISION_TEST_FORCE_DEPLOY
+        fold_ctrl.state = GIMBAL_UNFOLDING;
+#else
         fold_ctrl.state = gimbal_cmd_recv.request_mode == GIMBAL_REQUEST_DEPLOY ?
             GIMBAL_UNFOLDING : GIMBAL_FOLDING;
+#endif
 
         if (enable_requested)
             for (size_t i = 0; i < sizeof(motors) / sizeof(motors[0]); ++i)

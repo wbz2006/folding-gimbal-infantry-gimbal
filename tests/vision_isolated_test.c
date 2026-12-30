@@ -8,6 +8,7 @@
 #include "gimbal_frame.h"
 #include "master_process.h"
 #include "vision_controller.h"
+#include "vision_telemetry.h"
 #include "daemon.h"
 #include "bsp_usb.h"
 
@@ -27,6 +28,20 @@ static uint8_t mock_rx_during_usb_init = 0u;
 static uint8_t mock_late_irq_inject = 0u;
 static uint8_t mock_late_irq_frame[29];
 static uint32_t mock_primask_depth = 0u;
+UART_HandleTypeDef huart7 = {.gState = HAL_UART_STATE_READY};
+static uint32_t mock_uart7_tx_count = 0u;
+static uint16_t mock_uart7_last_len = 0u;
+
+int HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t length)
+{
+    (void)data;
+    if (uart == &huart7)
+    {
+        mock_uart7_tx_count++;
+        mock_uart7_last_len = length;
+    }
+    return 0;
+}
 
 static void mock_usb_feed(const uint8_t *data, uint16_t len);
 
@@ -139,6 +154,10 @@ static void test_vision_crc16(void)
     frame[10] ^= 0x01u;
     assert(Vision_Verify_CRC16_Check_Sum(frame, sizeof(frame)) == 0u);
 
+    /* 文档标准测试串 "123456789" 的 CRC16 校验值必须为 0x6F91 */
+    const uint8_t std_vec[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    assert(Vision_Get_CRC16_Check_Sum(std_vec, 9u, 0xFFFFu) == 0x6F91u);
+
     /* 空指针与短长度保护 */
     assert(Vision_Verify_CRC16_Check_Sum(NULL, sizeof(frame)) == 0u);
     assert(Vision_Verify_CRC16_Check_Sum(frame, 2u) == 0u);
@@ -192,6 +211,46 @@ static void test_gimbal_frame_transform(void)
     TEST_ASSERT_NEAR(angles[1], 10.0f * TEST_DEG_TO_RAD, 1e-5f);
     TEST_ASSERT_NEAR(rates[1], 1.0f, 1e-5f);
 
+    /* 3.1 预设 ④ 右旋 90° (X右/Y前/Z上) 与 ⑤ 翻面 180° 倒装 (X前/Y右/Z下) */
+    float half_up = -15.0f * TEST_DEG_TO_RAD * 0.5f; /* 抬枪 15deg -> 视觉 pitch = -15deg */
+    /* 在 ④ 中向左轴为 -X_ins，抬头绕 -X_ins 负转即绕 +X_ins 正转 +15deg */
+    float q_right_fwd_up[4] = {cosf(-half_up), sinf(-half_up), 0.0f, 0.0f};
+    float gyro_right_fwd_up[3] = {1.5f, 0.0f, 0.0f};
+    assert(GimbalFrameFromIMUEx(GIMBAL_FRAME_MOUNT_RIGHT_FWD_UP,
+                                q_right_fwd_up, gyro_right_fwd_up, q_out, angles, rates) == 1);
+    TEST_ASSERT_NEAR(angles[1], -15.0f * TEST_DEG_TO_RAD, 1e-5f);
+    TEST_ASSERT_NEAR(rates[1], -1.5f, 1e-5f);
+    assert(GimbalGunWorldFz(q_out) > 0.25f); /* 抬枪 15deg 时 fz = sin(15deg) ≈ +0.2588 > 0 */
+    /* 四元数双覆盖 q == -q：取反后 fz 符号不变 */
+    float q_neg[4] = {-q_out[0], -q_out[1], -q_out[2], -q_out[3]};
+    TEST_ASSERT_NEAR(GimbalGunWorldFz(q_neg), GimbalGunWorldFz(q_out), 1e-6f);
+
+    /* 在 ⑤ (X前/Y右/Z下) 水平倒装静止时 q_init=(0,1,0,0)，输出必须对齐到单位四元数 (1,0,0,0) */
+    float q_upside_down_init[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float gyro_upside_down[3] = {0.0f, 1.0f, -2.0f};
+    assert(GimbalFrameFromIMUEx(GIMBAL_FRAME_MOUNT_FWD_RIGHT_DOWN,
+                                q_upside_down_init, gyro_upside_down, q_out, angles, rates) == 1);
+    TEST_ASSERT_NEAR(q_out[0], 1.0f, 1e-5f);
+    TEST_ASSERT_NEAR(angles[0], 0.0f, 1e-5f);
+    TEST_ASSERT_NEAR(angles[1], 0.0f, 1e-5f);
+    TEST_ASSERT_NEAR(rates[0], 2.0f, 1e-5f);  /* r = -gz = +2 */
+    TEST_ASSERT_NEAR(rates[1], -1.0f, 1e-5f); /* q_rate = -gy = -1 */
+
+    /* 3.2 通用任意安装矩阵版：代入现车反装 180° 应与预设 ② 完全一致 */
+    const float B_180[3][3] = {{-1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    const float qA_180[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+    const float qB_180[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    assert(GimbalFrameFromIMU_CustomMount(q_c_board, gyro_c_board, B_180, qA_180, qB_180,
+                                          q_out, angles, rates) == 1);
+    TEST_ASSERT_NEAR(angles[1], -10.0f * TEST_DEG_TO_RAD, 1e-5f);
+    TEST_ASSERT_NEAR(rates[0], 0.5f / cosf(10.0f * TEST_DEG_TO_RAD), 1e-5f);
+    TEST_ASSERT_NEAR(rates[1], -1.0f, 1e-5f);
+
+    /* 3.3 通用安装矩阵含 NaN 时必须拒绝 */
+    const float B_nan[3][3] = {{NAN, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    assert(GimbalFrameFromIMU_CustomMount(q_c_board, gyro_c_board, B_nan, qA_180, qB_180,
+                                          q_out, angles, rates) == 0);
+
     /* 4. GimbalYawOffsetQuaternion：扣除 +30deg 零位后航向归零 */
     float q_offset[4] = {cosf(half_yaw), 0.0f, 0.0f, sinf(half_yaw)};
     GimbalYawOffsetQuaternion(q_offset, 30.0f);
@@ -244,6 +303,38 @@ static void test_master_process_sp_protocol(void)
     TEST_ASSERT_NEAR(read_le_float(mock_usb_tx_last + 35u), VISION_DEFAULT_BULLET_SPEED_MPS, 1e-5f);
     uint16_t sent_count = (uint16_t)mock_usb_tx_last[39] | ((uint16_t)mock_usb_tx_last[40] << 8);
     assert(sent_count == 42u);
+
+    /* 1.1 观测结构体 vision_debug_tx 与 JustFloat 16 路采数帧校验 */
+    assert(vision_debug_tx.src_ok == 1u);
+    TEST_ASSERT_NEAR(vision_debug_tx.norm2, 1.0f, 1e-4f);
+    TEST_ASSERT_NEAR(vision_debug_tx.pitch_rad, 10.0f * TEST_DEG_TO_RAD, 1e-5f);
+    assert(vision_debug_tx.gun_fz < -0.15f); /* 低头 10deg 时 fz = -sin(10deg) ≈ -0.1736 */
+
+    attitude_t mock_att = {
+        .Gyro = {1.0f, 0.2f, 0.5f},
+        .Accel = {0.1f, -1.7f, 9.65f},
+        .Roll = 0.0f,
+        .Pitch = 10.0f,
+        .Yaw = 0.0f,
+        .YawTotalAngle = 0.0f,
+    };
+    uint8_t jf_buf[VISION_TELEMETRY_FRAME_SIZE];
+    Vision_Tx_Debug_s tx_copy;
+    VisionGetTxDebugSnapshot(&tx_copy);
+    assert(VisionTelemetryBuildJustFloat(&mock_att, &tx_copy, jf_buf) == VISION_TELEMETRY_FRAME_SIZE);
+    assert(VISION_TELEMETRY_FRAME_SIZE == 68u);
+    assert(jf_buf[64] == 0x00u && jf_buf[65] == 0x00u && jf_buf[66] == 0x80u && jf_buf[67] == 0x7Fu);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 0u), 0.1f, 1e-5f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 8u), 9.65f, 1e-5f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 28u), 10.0f, 1e-5f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 32u), cosf(half_pitch), 1e-5f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 56u), 10.0f * TEST_DEG_TO_RAD, 1e-5f);
+
+    /* 4 分频 50 Hz 触发校验 */
+    mock_uart7_tx_count = 0u;
+    for (int i = 0; i < 4; ++i)
+        VisionTelemetryPoll(&mock_att, &tx_copy);
+    assert(mock_uart7_tx_count == 1u && mock_uart7_last_len == 68u);
 
     /* 2. USB 发送忙锁死与 reset_cbk 重枚举恢复 */
     uint32_t busy_before = vision_debug_tx_busy_skip_cnt;

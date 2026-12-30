@@ -279,6 +279,11 @@ int main(void)
     assert_q_unit_finite(q_snap);
     assert(isfinite(gyro_snap[0]) && isfinite(gyro_snap[1]) && isfinite(gyro_snap[2]));
     assert(INS_GetQuaternionSnapshot(NULL, NULL) == 1);
+    attitude_t att_snap;
+    float q_full[4] = {0};
+    assert(INS_GetFullSnapshot(&att_snap, q_full) == 1);
+    assert_q_unit_finite(q_full);
+    assert(isfinite(att_snap.Accel[2]) && isfinite(att_snap.Pitch));
 
     /* 5. QuaternionEKF 大角度旋转、零加速度、NaN 输入及重复初始化保护 */
     for (int i = 0; i < 600; ++i)

@@ -113,6 +113,26 @@ _Static_assert(sizeof(Vision_Recv_Data_s) == 28, "Vision_Recv_Data_s alignment m
 #define VISION_RECV_SIZE ((uint8_t)sizeof(Vision_Recv_s))
 #define VISION_SEND_SIZE ((uint8_t)sizeof(Vision_Send_s))
 
+/* 自然对齐的发送帧调试观测结构，直接从最终 43B 发送缓存读回，便于 LiveWatch 与 UART7 遥测核对。 */
+typedef struct
+{
+    uint8_t src_ok;
+    float q[4];
+    float norm2;
+    float gun_fz;
+    float yaw_rad;
+    float yaw_vel_rad;
+    float pitch_rad;
+    float pitch_vel_rad;
+} Vision_Tx_Debug_s;
+
+extern volatile Vision_Tx_Debug_s vision_debug_tx;
+
+/**
+ * @brief 读取最近一次打包写入的 43B 上行调试快照（按 volatile 语义安全拷贝，不剥离限定符）
+ */
+void VisionGetTxDebugSnapshot(Vision_Tx_Debug_s *out);
+
 extern volatile uint32_t vision_debug_rx_callback_cnt;
 extern volatile uint32_t vision_debug_header_fail_cnt;
 extern volatile uint32_t vision_debug_crc_fail_cnt;

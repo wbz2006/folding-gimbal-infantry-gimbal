@@ -67,6 +67,7 @@ volatile uint32_t vision_debug_tx_attempt_cnt;
 volatile uint32_t vision_debug_tx_send_cnt;
 volatile uint32_t vision_debug_tx_busy_skip_cnt;
 volatile uint32_t vision_debug_tx_null_skip_cnt;
+volatile Vision_Tx_Debug_s vision_debug_tx;
 
 static float VisionWireAngleToDegree(float value)
 {
@@ -412,6 +413,38 @@ void VisionSetAltitude(float yaw, float pitch, float roll, float yaw_vel,
     VisionWritePackedFloat(&vision_send_data.pitch, pitch_rad);
     VisionWritePackedFloat(&vision_send_data.yaw_vel, yaw_vel_rad);
     VisionWritePackedFloat(&vision_send_data.pitch_vel, pitch_vel_rad);
+
+    /* 从最终 packed 发送帧逐字节读回并记录到自然对齐观测结构体，保证所见即所发。 */
+    float wire_q[4];
+    float wire_norm2 = 0.0f;
+    for (uint8_t i = 0u; i < 4u; ++i)
+    {
+        wire_q[i] = VisionReadPackedFloat(&vision_send_data.q[i]);
+        wire_norm2 += wire_q[i] * wire_q[i];
+        vision_debug_tx.q[i] = wire_q[i];
+    }
+    vision_debug_tx.src_ok = source_valid;
+    vision_debug_tx.norm2 = wire_norm2;
+    vision_debug_tx.gun_fz = GimbalGunWorldFz(wire_q);
+    vision_debug_tx.yaw_rad = VisionReadPackedFloat(&vision_send_data.yaw);
+    vision_debug_tx.yaw_vel_rad = VisionReadPackedFloat(&vision_send_data.yaw_vel);
+    vision_debug_tx.pitch_rad = VisionReadPackedFloat(&vision_send_data.pitch);
+    vision_debug_tx.pitch_vel_rad = VisionReadPackedFloat(&vision_send_data.pitch_vel);
+}
+
+void VisionGetTxDebugSnapshot(Vision_Tx_Debug_s *out)
+{
+    if (out == NULL)
+        return;
+    out->src_ok = vision_debug_tx.src_ok;
+    for (uint8_t i = 0u; i < 4u; ++i)
+        out->q[i] = vision_debug_tx.q[i];
+    out->norm2 = vision_debug_tx.norm2;
+    out->gun_fz = vision_debug_tx.gun_fz;
+    out->yaw_rad = vision_debug_tx.yaw_rad;
+    out->yaw_vel_rad = vision_debug_tx.yaw_vel_rad;
+    out->pitch_rad = vision_debug_tx.pitch_rad;
+    out->pitch_vel_rad = vision_debug_tx.pitch_vel_rad;
 }
 
 void VisionSetIMUAltitude(const float imu_quaternion[4], const float imu_gyro[3])

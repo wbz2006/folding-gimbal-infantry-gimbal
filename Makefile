@@ -125,6 +125,7 @@ modules/imu/BMI088Middleware.c \
 modules/imu/ins_task.c \
 modules/master_machine/master_process.c \
 modules/master_machine/vision_controller.c \
+modules/master_machine/vision_telemetry.c \
 modules/master_machine/seasky_protocol.c \
 modules/motor/DJImotor/dji_motor.c \
 modules/motor/HTmotor/HT04.c \

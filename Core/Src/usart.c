@@ -128,7 +128,14 @@ void MX_UART7_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN UART7_Init 2 */
-
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart7, UART_TXFIFO_THRESHOLD_1_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_EnableFifoMode(&huart7) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END UART7_Init 2 */
 
 }
@@ -498,7 +505,7 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     HAL_NVIC_SetPriority(UART7_IRQn, 5, 0);
     HAL_NVIC_EnableIRQ(UART7_IRQn);
   /* USER CODE BEGIN UART7_MspInit 1 */
-
+    HAL_NVIC_SetPriority(UART7_IRQn, 12, 0);
   /* USER CODE END UART7_MspInit 1 */
   }
   else if(uartHandle->Instance==UART8)

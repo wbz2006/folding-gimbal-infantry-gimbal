@@ -87,6 +87,7 @@ attitude_t *INS_Init(void);
 attitude_t *INS_GetData(void);
 void INS_GetAttitudeSnapshot(attitude_t *out);
 uint8_t INS_GetQuaternionSnapshot(float q_out[4], float gyro_out[3]);
+uint8_t INS_GetFullSnapshot(attitude_t *att_out, float q_out[4]);
 uint8_t INS_IsInitialized(void);
 // 校准、姿态初始化和首次有效解算均完成后置位，运行时失反馈不清除此启动标志。
 uint8_t INS_IsReady(void);

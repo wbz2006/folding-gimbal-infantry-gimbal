@@ -20,6 +20,9 @@
 #include "vtx_control.h"
 #include "heat_control.h"
 #include "ins_task.h"
+#include "master_process.h"
+#include "vision_controller.h"
+#include "vision_telemetry.h"
 #include "message_center.h"
 #include "general_def.h"
 #include "dji_motor.h"
@@ -31,6 +34,18 @@
 #include <stdbool.h>
 #include <math.h>
 #include <string.h>
+
+/* 自瞄测试分支：固定请求展开态（避免机械折叠位压断 USB 线），正式合并回主线时可设为 0 恢复折叠。 */
+#ifndef VISION_TEST_FORCE_DEPLOY
+#define VISION_TEST_FORCE_DEPLOY 1U
+#endif
+/* 台架无裁判系统时允许遥控左上档自瞄按默认射频测试开火；正式上场/合并主线前必须设为 0U（无裁判数据一律由热控停射）。 */
+#ifndef VISION_TEST_BYPASS_HEAT_WHEN_INVALID
+#define VISION_TEST_BYPASS_HEAT_WHEN_INVALID 1U
+#endif
+#ifndef VISION_AUTO_FIRE_DEFAULT_RATE
+#define VISION_AUTO_FIRE_DEFAULT_RATE 8.0f
+#endif
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
@@ -60,6 +75,11 @@ static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 static HeatControlInstance heat_control;
 static Publisher_t *heat_data_pub;
+static VisionControllerInstance vision_ctrl;
+static Publisher_t *gimbal_vision_ff_pub;
+static Gimbal_Vision_FF_s gimbal_vision_ff_send;
+static bool vision_aim_last;
+static bool dbus_estop_latched;
 
 #ifdef GIMBAL_BOARD
 static bool chassis_link_valid; // 底盘板 CAN 链路(含数据新鲜度检查)是否有效
@@ -86,8 +106,15 @@ void RobotCMDInit()
 {
     rc_data = RemoteControlInit(&huart5);   // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
     vtx_data = VtxControlInit(&huart1, VTX_MODULE_TYPE);
+    VisionInit(NULL);
+    Vision_Controller_Config_s vision_cfg = VisionControllerDefaultConfig();
+    vision_cfg.pitch_min_deg = PITCH_MIN_ANGLE;
+    vision_cfg.pitch_max_deg = PITCH_MAX_ANGLE;
+    vision_cfg.fire_policy = VISION_FIRE_POLICY_MODE2_LEVEL;
+    VisionControllerInit(&vision_ctrl, &vision_cfg);
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
+    gimbal_vision_ff_pub = PubRegister(GIMBAL_VISION_FF_TOPIC, sizeof(Gimbal_Vision_FF_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
@@ -122,12 +149,19 @@ void RobotCMDInit()
     gimbal_cmd_send.pitch = 0.0f;
     gimbal_cmd_send.yaw = 0;
     gimbal_cmd_send.gimbal_mode = GIMBAL_IMU_MODE;  // 云台闭环控制模式
+#if VISION_TEST_FORCE_DEPLOY
+    gimbal_cmd_send.request_mode = GIMBAL_REQUEST_DEPLOY;
+#else
     gimbal_cmd_send.request_mode = GIMBAL_REQUEST_FOLD;
+#endif
     chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
     chassis_cmd_send.wz = 0;
 
     normal_chassis_mode = CHASSIS_NO_FOLLOW;
     gimbal_request_mode = gimbal_cmd_send.request_mode;
+    memset(&gimbal_vision_ff_send, 0, sizeof(gimbal_vision_ff_send));
+    vision_aim_last = false;
+    dbus_estop_latched = false;
     robot_state = ROBOT_STOP;
 }
 
@@ -159,17 +193,29 @@ static void RemoteControlSet(void)
 {
     const uint8_t left_switch = rc_data[TEMP].rc.switch_left;
     const uint8_t right_switch = rc_data[TEMP].rc.switch_right;
+#if VISION_TEST_FORCE_DEPLOY
+    gimbal_request_mode = GIMBAL_REQUEST_DEPLOY;
+#else
     if (switch_is_down(left_switch))
         gimbal_request_mode = GIMBAL_REQUEST_FOLD;
-    else if (switch_is_mid(left_switch))
+    else if (switch_is_mid(left_switch) || switch_is_up(left_switch))
         gimbal_request_mode = GIMBAL_REQUEST_DEPLOY;
-    // 左上档使用图传键鼠，保留最后的折叠/展开请求。
+#endif
     if (switch_is_up(right_switch))
         normal_chassis_mode = CHASSIS_NO_FOLLOW;
     else if (switch_is_mid(right_switch))
         normal_chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     else if (switch_is_down(right_switch))
         normal_chassis_mode = CHASSIS_ROTATE;
+
+    // 左上档固定为展开态 + 自瞄全自动开火，发射由视觉仲裁统一接管；其余档位由拨轮控制发射。
+    if (switch_is_up(left_switch))
+    {
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
+        shoot_cmd_send.shoot_rate = VISION_AUTO_FIRE_DEFAULT_RATE;
+        return;
+    }
 
     // 发射参数
     // 摩擦轮控制,拨轮向上打为负,向下为正
@@ -193,6 +239,9 @@ static void VideoTransmissionControlSet(void)
     static const chassis_mode_e chassis_modes[] = {
         CHASSIS_ZERO_FORCE, CHASSIS_NO_FOLLOW, CHASSIS_FOLLOW_GIMBAL_YAW, CHASSIS_ROTATE,
     };
+#if VISION_TEST_FORCE_DEPLOY
+    gimbal_request_mode = GIMBAL_REQUEST_DEPLOY;
+#endif
     shoot_cmd_send.bullet_speed = bullet_speeds[vtx_data->key_count[KEY_PRESS][Key_Z] % 3];
     shoot_cmd_send.load_mode = vtx_data->mouse.press_l ?
         load_modes[vtx_data->key_count[KEY_PRESS][Key_E] % 4] : LOAD_STOP;
@@ -201,12 +250,6 @@ static void VideoTransmissionControlSet(void)
     shoot_cmd_send.shoot_rate = 8;
     chassis_cmd_send.chassis_speed_buff = 40 + 20 * (vtx_data->key_count[KEY_PRESS][Key_C] % 4);
     normal_chassis_mode = chassis_modes[vtx_data->key_count[KEY_PRESS][Key_X] % 4];
-}
-
-static bool InputValid(void)
-{
-    return RemoteControlIsOnline() &&
-           (!switch_is_up(rc_data[TEMP].rc.switch_left) || VtxControlIsOnline());
 }
 
 const App_Fault_s *RobotCMDGetFault(void)
@@ -241,23 +284,25 @@ static bool ShootFeedbackReady(void)
     return DaemonIsOnline(shoot_feedback_daemon);
 }
 
-static bool StopRequired(void)
+static bool StopRequired(bool vtx_online, bool rc_online)
 {
-    return !InputValid() || rc_data[TEMP].rc.dial > 300;
+    /* DBUS 拨轮急停保留最高优先级并锁存，避免拍急停后断开/关闭 DBUS 时被图传自动复活。 */
+    return !(vtx_online || rc_online) || dbus_estop_latched ||
+           (rc_online && rc_data[TEMP].rc.dial > 300);
 }
 
 /**
- * @brief 控制权限仲裁：综合遥控输入、就绪状态与折叠形态，生成本周期的
+ * @brief 控制权限仲裁：综合图传高优先/遥控输入、就绪状态、折叠形态与视觉自瞄，生成本周期的
  *        云台/底盘/发射指令；未放行的控制量保持安全值。
- *
- * 形态判定同时使用本地请求与云台反馈，抵消 CMD 与 Gimbal 之间一周期的
- * 反馈滞后。全部形态均允许平移；折叠完成后左横杆控制底盘旋转。
- * Yaw、Pitch 与发射仅在部署完成时放行。
  */
-static void ArbitrateControlOutput(void)
+static void ArbitrateControlOutput(bool vtx_online, bool rc_online)
 {
-    const bool video_control = switch_is_up(rc_data[TEMP].rc.switch_left);
-    const bool motion_input = InputValid();
+    const bool video_control = vtx_online;
+    const bool rc_vision_mode = !video_control && rc_online &&
+                                switch_is_up(rc_data[TEMP].rc.switch_left);
+    const bool vision_aim_requested = video_control ?
+                                      (vtx_data->mouse.press_r != 0U) : rc_vision_mode;
+    const bool motion_input = vtx_online || rc_online;
     const bool enabled = INS_IsReady() && robot_state == ROBOT_READY;
     const bool gimbal_ready = FeedbackReady() &&
                               gimbal_fetch_data.action_fault_flags == GIMBAL_ACTION_FAULT_NONE;
@@ -271,11 +316,12 @@ static void ArbitrateControlOutput(void)
     const bool chassis_allowed = motion_input && enabled && gimbal_ready;
     const bool yaw_allowed = motion_input && enabled && gimbal_ready && deployed;
     const bool pitch_allowed = motion_input && enabled && gimbal_ready && deployed;
+    const bool vision_aim_active = vision_aim_requested && yaw_allowed && pitch_allowed;
     gimbal_cmd_send.request_mode = gimbal_request_mode; // 本地形态请求直接下发
     // 动作故障保持本地停机；右上档才发送零力矩确认，不随普通故障自动重试。
     const bool action_waiting = DaemonIsOnline(gimbal_feedback_daemon) &&
                                 gimbal_fetch_data.action_fault_flags != GIMBAL_ACTION_FAULT_NONE &&
-                                !switch_is_up(rc_data[TEMP].rc.switch_right);
+                                !(rc_online && switch_is_up(rc_data[TEMP].rc.switch_right));
     gimbal_cmd_send.gimbal_mode = enabled && (gimbal_ready || action_waiting) ?
         GIMBAL_IMU_MODE : GIMBAL_ZERO_FORCE;
     chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
@@ -303,27 +349,76 @@ static void ArbitrateControlOutput(void)
         else if (deployed)
             chassis_cmd_send.chassis_mode = normal_chassis_mode;
     }
-    // Yaw 目标重同步(满足任一)：首次运行 / Yaw 权限边沿 / 系统禁用 / 形态完成边沿。
-    // 重同步到 IMU 连续角，展开恢复时不追赶折叠期间的旧目标。
-    if (FeedbackReady() && (!yaw_target_initialized || yaw_allowed != yaw_input_last || !enabled || !gimbal_ready ||
-                           ((folded || deployed) && !shape_complete_last)))
+
+    /* 始终推进自瞄控制器（未放行时自动复位并同步帧号与开火基线，杜绝退出/恢复时跳变或补射）。 */
+    Vision_Gimbal_Feedback_s vision_fb = {
+        .now_ms = HAL_GetTick(),
+        .allow_control = vision_aim_active ? 1U : 0U,
+        .vision_online = 0U,
+        .current_yaw_single_deg = gimbal_fetch_data.gimbal_imu_data.Yaw,
+        .current_yaw_total_deg = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle,
+        .current_pitch_deg = gimbal_fetch_data.gimbal_imu_data.Pitch,
+        .yaw_limit_enable = 0U,
+        .yaw_min_deg = 0.0f,
+        .yaw_max_deg = 0.0f,
+    };
+    Vision_Ctrl_Output_s vision_out;
+    VisionControllerUpdateFromMaster(&vision_ctrl, &vision_fb, &vision_out);
+    memset(&gimbal_vision_ff_send, 0, sizeof(gimbal_vision_ff_send));
+
+    // Yaw 目标重同步(满足任一)：首次运行 / Yaw 权限边沿 / 进出自瞄边沿 / 系统禁用 / 形态完成边沿。
+    if (FeedbackReady() && (!yaw_target_initialized || yaw_allowed != yaw_input_last ||
+                            vision_aim_active != vision_aim_last || !enabled || !gimbal_ready ||
+                            ((folded || deployed) && !shape_complete_last)))
     {
         gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
         yaw_target_initialized = true;
     }
-    if (yaw_allowed) // 目标不做取模
-        gimbal_cmd_send.yaw -= video_control ?
-            (float)vtx_data->mouse.x / 660.0f * 10.0f : 0.001f * (float)rc_data[TEMP].rc.rocker_l_;
-    yaw_input_last = yaw_allowed;
-    shape_complete_last = FeedbackReady() && (folded || deployed);
-    if (pitch_allowed) // 仅部署态
+    // 进出自瞄边沿同步重同步 Pitch 到当前 IMU 姿态，杜绝退出自瞄瞬间残留旧视觉 Pitch 目标引发枪口阶跃。
+    if (FeedbackReady() && vision_aim_active != vision_aim_last)
     {
-        gimbal_cmd_send.pitch += video_control ?
-            (float)vtx_data->mouse.y / 660.0f * 10.0f : -0.0005f * (float)rc_data[TEMP].rc.rocker_l1;
+        gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
         GimbalPitchAngleLimit();
     }
+    if (vision_aim_active)
+    {
+        gimbal_cmd_send.yaw = vision_out.yaw_target_deg;
+        gimbal_cmd_send.pitch = vision_out.pitch_target_deg;
+        GimbalPitchAngleLimit();
+        if (vision_out.tracking_valid)
+        {
+            gimbal_vision_ff_send.active = 1U;
+            gimbal_vision_ff_send.yaw_speed_ff_rad_s = vision_out.yaw_speed_ff_rad_s;
+            gimbal_vision_ff_send.yaw_acc_ff_rad_s2 = vision_out.yaw_acc_ff_rad_s2;
+            gimbal_vision_ff_send.pitch_speed_ff_rad_s = vision_out.pitch_speed_ff_rad_s;
+            gimbal_vision_ff_send.pitch_acc_ff_rad_s2 = vision_out.pitch_acc_ff_rad_s2;
+        }
+        /* 遥控左上档全自动开火：视觉在线才预转摩擦轮，有效跟踪且 mode==2 时自动连发。 */
+        if (rc_vision_mode)
+        {
+            shoot_cmd_send.friction_mode = VisionIsOnline() ? FRICTION_ON : FRICTION_OFF;
+            shoot_cmd_send.load_mode = (vision_out.tracking_valid && vision_out.fire_active) ?
+                                           LOAD_BURSTFIRE : LOAD_STOP;
+            shoot_cmd_send.shoot_rate = VISION_AUTO_FIRE_DEFAULT_RATE;
+        }
+    }
     else
-        gimbal_cmd_send.pitch = 0.0f;
+    {
+        if (yaw_allowed) // 目标不做取模
+            gimbal_cmd_send.yaw -= video_control ?
+                (float)vtx_data->mouse.x / 660.0f * 10.0f : 0.001f * (float)rc_data[TEMP].rc.rocker_l_;
+        if (pitch_allowed) // 仅部署态
+        {
+            gimbal_cmd_send.pitch += video_control ?
+                (float)vtx_data->mouse.y / 660.0f * 10.0f : -0.0005f * (float)rc_data[TEMP].rc.rocker_l1;
+            GimbalPitchAngleLimit();
+        }
+        else
+            gimbal_cmd_send.pitch = 0.0f;
+    }
+    yaw_input_last = yaw_allowed;
+    vision_aim_last = vision_aim_active;
+    shape_complete_last = FeedbackReady() && (folded || deployed);
     // 折叠及过渡期间均禁用发射。
     if (!deployed || !motion_input || !enabled || !gimbal_ready || !shoot_ready)
     {
@@ -335,23 +430,28 @@ static void ArbitrateControlOutput(void)
         shoot_cmd_send.shoot_mode = SHOOT_ON;
 }
 
-static void EmergencyHandler(void)
+static void EmergencyHandler(bool vtx_online, bool rc_online)
 {
+    if (rc_online)
+    {
+        if (rc_data[TEMP].rc.dial > 300)
+            dbus_estop_latched = true;
+        else if (rc_data[TEMP].rc.dial <= 100)
+            dbus_estop_latched = false;
+    }
     memset(&cmd_fault, 0, sizeof(cmd_fault));
-    if (!RemoteControlIsOnline())
+    if (!(vtx_online || rc_online))
         cmd_fault.control_fault_flags = APP_CONTROL_FAULT_REMOTE_OFFLINE;
-    else if (switch_is_up(rc_data[TEMP].rc.switch_left) && !VtxControlIsOnline())
-        cmd_fault.control_fault_flags = APP_CONTROL_FAULT_VIDEO_OFFLINE;
     if (!FeedbackReady() || !ShootFeedbackReady())
         cmd_fault.comm_fault_flags = APP_COMM_FAULT_FEEDBACK_OFFLINE;
-    robot_state = StopRequired() ? ROBOT_STOP : ROBOT_READY;
+    robot_state = StopRequired(vtx_online, rc_online) ? ROBOT_STOP : ROBOT_READY;
 }
 
 /**
  * @brief 机器人核心控制任务，由 RobotTask() 以 200Hz 调用(必须高于视觉发送频率)。
  *
- * 每周期流程：拉取各应用反馈(底盘走板间 CAN) -> 遥控输入解析 -> 输入急停判断
- * -> 分应用权限仲裁 -> 发布命令(消息或板间 CAN)、发送视觉数据。
+ * 每周期流程：拉取各应用反馈(底盘走板间 CAN) -> 单周期快照在线状态并复位瞬时输出
+ * -> 遥控/图传输入解析 -> 急停判断与锁存 -> 分应用权限仲裁 -> 发布命令与发送视觉/采数帧。
  */
 void RobotCMDTask()
 {
@@ -372,23 +472,31 @@ void RobotCMDTask()
         DaemonReload(shoot_feedback_daemon);
     if (SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data))
         DaemonReload(gimbal_feedback_daemon);
-    // 瞬时速度每周期从零开始生成，形态边界不覆盖当周期正常折叠输入。
+
+    // 单周期一次性快照控制链路在线状态，杜绝周期内 TOCTOU 切换不一致。
+    const bool vtx_online = VtxControlIsOnline() != 0U;
+    const bool rc_online = RemoteControlIsOnline() != 0U;
+
+    // 瞬时速度与发射瞬时指令每周期从安全初值生成，防止图传/遥控切换残留单发、三连发或旧弹速。
     chassis_cmd_send.vx = chassis_cmd_send.vy = chassis_cmd_send.wz = 0.0f;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
+    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.bullet_speed = BULLET_SPEED_NONE;
+    shoot_cmd_send.shoot_rate = 0.0f;
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     if (FeedbackReady())
         CalcOffsetAngle();
     else
         chassis_cmd_send.offset_angle = 0.0f;
-    if (InputValid())
-    {
+    if (vtx_online)
+        VideoTransmissionControlSet();
+    else if (rc_online)
         RemoteControlSet();
-        if (switch_is_up(rc_data[TEMP].rc.switch_left))
-            VideoTransmissionControlSet();
-    }
 
-    EmergencyHandler();
-    ArbitrateControlOutput();
+    EmergencyHandler(vtx_online, rc_online);
+    ArbitrateControlOutput(vtx_online, rc_online);
 
     HeatControlData_s heat_data = {
         .current_heat = chassis_fetch_data.rest_heat,
@@ -400,17 +508,24 @@ void RobotCMDTask()
     heat_data.valid = heat_data.valid && DaemonIsOnline(chassis_feedback_daemon);
 #endif
     PubPushMessage(heat_data_pub, &heat_data);
-    const bool video_burst = switch_is_up(rc_data[TEMP].rc.switch_left) &&
-                             shoot_cmd_send.load_mode == LOAD_BURSTFIRE;
+    const bool rc_vision_burst = !vtx_online && rc_online &&
+                                 switch_is_up(rc_data[TEMP].rc.switch_left) &&
+                                 shoot_cmd_send.load_mode == LOAD_BURSTFIRE;
+#if VISION_TEST_BYPASS_HEAT_WHEN_INVALID
+    const bool heat_managed_burst = (vtx_online && shoot_cmd_send.load_mode == LOAD_BURSTFIRE) ||
+                                    (rc_vision_burst && heat_data.valid);
+#else
+    const bool heat_managed_burst = (vtx_online && shoot_cmd_send.load_mode == LOAD_BURSTFIRE) ||
+                                    rc_vision_burst;
+#endif
     const float heat_rate = HeatControlCalculate(&heat_control,
         shoot_cmd_send.shoot_mode == SHOOT_ON &&
         shoot_cmd_send.friction_mode == FRICTION_ON &&
-        video_burst);
-    if (video_burst)
+        heat_managed_burst);
+    if (heat_managed_burst)
         shoot_cmd_send.shoot_rate = heat_rate;
 
     // 推送消息和双板通信
-    // 其他应用所需的控制数据在remotecontrolsetmode和mousekeysetmode中完成设置
 #ifdef ONE_BOARD
     PubPushMessage(chassis_cmd_pub, (void *)&chassis_cmd_send);
 #endif // ONE_BOARD
@@ -418,5 +533,23 @@ void RobotCMDTask()
     CANCommSend(cmd_can_comm, (void *)&chassis_cmd_send);
 #endif // GIMBAL_BOARD
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
+    PubPushMessage(gimbal_vision_ff_pub, (void *)&gimbal_vision_ff_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
+
+    /* 无论是否急停/折叠，每周期统一发送 43B SP 姿态帧（USB）与 50Hz JustFloat 采数帧（UART7）。 */
+    attitude_t ins_att = {0};
+    float ins_q[4] = {0.0f};
+    const uint8_t ins_ok = INS_GetFullSnapshot(&ins_att, ins_q);
+    if (ins_ok)
+        VisionSetIMUAltitude(ins_q, ins_att.Gyro);
+    else
+        VisionSetIMUAltitude(NULL, NULL);
+    const float bullet_mps = (chassis_fetch_data.bullet_speed > BULLET_SPEED_NONE) ?
+                                 (float)chassis_fetch_data.bullet_speed : 0.0f;
+    VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, bullet_mps);
+    VisionSend();
+
+    Vision_Tx_Debug_s tx_dbg_copy;
+    VisionGetTxDebugSnapshot(&tx_dbg_copy);
+    VisionTelemetryPoll(ins_ok ? &ins_att : NULL, &tx_dbg_copy);
 }
