@@ -290,8 +290,8 @@ static void ArbitrateControlOutput(void)
         }
         else
         {
-            chassis_cmd_send.vy = 1.0f * (float)rc_data[TEMP].rc.rocker_r_;
-            chassis_cmd_send.vx = -1.0f * (float)rc_data[TEMP].rc.rocker_r1;
+            chassis_cmd_send.vy = 3.0f * (float)rc_data[TEMP].rc.rocker_r_;
+            chassis_cmd_send.vx = -3.0f * (float)rc_data[TEMP].rc.rocker_r1;
         }
         if (folded)
         {
