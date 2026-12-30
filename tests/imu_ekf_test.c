@@ -272,6 +272,14 @@ int main(void)
     INS_Task();
     assert(INS_IsFeedbackValid());
 
+    /* 4.1 四元数+角速度原子快照检查 */
+    float q_snap[4] = {0};
+    float gyro_snap[3] = {0};
+    assert(INS_GetQuaternionSnapshot(q_snap, gyro_snap) == 1);
+    assert_q_unit_finite(q_snap);
+    assert(isfinite(gyro_snap[0]) && isfinite(gyro_snap[1]) && isfinite(gyro_snap[2]));
+    assert(INS_GetQuaternionSnapshot(NULL, NULL) == 1);
+
     /* 5. QuaternionEKF 大角度旋转、零加速度、NaN 输入及重复初始化保护 */
     for (int i = 0; i < 600; ++i)
     {

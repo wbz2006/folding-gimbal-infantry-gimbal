@@ -134,6 +134,19 @@ void INS_GetAttitudeSnapshot(attitude_t *out)
     __set_PRIMASK(primask);
 }
 
+uint8_t INS_GetQuaternionSnapshot(float q_out[4], float gyro_out[3])
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (q_out != NULL)
+        memcpy(q_out, INS.q, sizeof(INS.q));
+    if (gyro_out != NULL)
+        memcpy(gyro_out, INS.Gyro, sizeof(INS.Gyro));
+    uint8_t valid = INS_IsFeedbackValid();
+    __set_PRIMASK(primask);
+    return valid;
+}
+
 attitude_t *INS_Init(void)
 {
     if (INS.init)
@@ -219,16 +232,16 @@ void INS_Task(void)
             return;
         }
 
-        memcpy(INS.q, QEKF_INS.q, sizeof(QEKF_INS.q));
-
-        // 机体系基向量转换到导航坐标系，本例选取惯性系为导航系
-        BodyFrameToEarthFrame(xb, INS.xn, INS.q);
-        BodyFrameToEarthFrame(yb, INS.yn, INS.q);
-        BodyFrameToEarthFrame(zb, INS.zn, INS.q);
+        // 机体系基向量转换到导航坐标系，本例选取惯性系为导航系（使用局部 q_sample 避免临界区外写 INS.q）
+        float q_sample[4];
+        memcpy(q_sample, QEKF_INS.q, sizeof(q_sample));
+        BodyFrameToEarthFrame(xb, INS.xn, q_sample);
+        BodyFrameToEarthFrame(yb, INS.yn, q_sample);
+        BodyFrameToEarthFrame(zb, INS.zn, q_sample);
 
         // 将重力从导航坐标系n转换到机体系b,随后根据加速度计数据计算运动加速度
         float gravity_b[3];
-        EarthFrameToBodyFrame(gravity, gravity_b, INS.q);
+        EarthFrameToBodyFrame(gravity, gravity_b, q_sample);
         float lpf_denom = INS.AccelLPF + dt;
         if (lpf_denom > 1e-6f)
         {
@@ -238,11 +251,12 @@ void INS_Task(void)
                                        INS.MotionAccel_b[i] * INS.AccelLPF / lpf_denom;
             }
         }
-        BodyFrameToEarthFrame(INS.MotionAccel_b, INS.MotionAccel_n, INS.q); // 转换回导航系n
+        BodyFrameToEarthFrame(INS.MotionAccel_b, INS.MotionAccel_n, q_sample); // 转换回导航系n
 
-        // 短临界区原子提交完整姿态帧，避免控制任务读取到跨周期撕裂数据。
+        // 短临界区原子提交完整姿态帧与四元数，避免控制/视觉任务读取到跨周期撕裂数据。
         uint32_t primask = __get_PRIMASK();
         __disable_irq();
+        memcpy(INS.q, q_sample, sizeof(INS.q));
         INS.Accel[X] = accel_sample[X];
         INS.Accel[Y] = accel_sample[Y];
         INS.Accel[Z] = accel_sample[Z];
