@@ -15,23 +15,24 @@
 #define GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG     (0.0f)
 #endif
 #ifndef GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD
-#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (-2.12f)
+#define GIMBAL_FOLD_LOWER_PITCH_TARGET_RAD     (1.02f)
 #endif
 #ifndef GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD
-#define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (-3.13f)
+#define GIMBAL_DEPLOY_LOWER_PITCH_TARGET_RAD   (0.0f)
 #endif
 
 // MIT 参数：下 pitch参数
-#define GIMBAL_LOWER_PITCH_MIT_KP              (100.0f)
-#define GIMBAL_LOWER_PITCH_MIT_KD              (2.5f)
+#define GIMBAL_LOWER_PITCH_MIT_KP              (40.0f)
+#define GIMBAL_LOWER_PITCH_MIT_KD              (1.5f)
 
 // MIT 力矩前馈，单位 N*m；需按实际保持力矩标定正负和大小。
 #define GIMBAL_LOWER_PITCH_MIT_TORQUE_FF_NM    (0.3f)
-#define GIMBAL_YAW_RESISTANCE_FF_NM            (0.15f)
+/* 2026-12-30 实机静态辨识安全动摩擦基线 Ks_ff=0.13 N*m（配套 Ka=0.0360, Kv=0.0230） */
+#define GIMBAL_YAW_RESISTANCE_FF_NM            (0.13f)
 
 // 到位位置误差限值。
 #define GIMBAL_UPPER_PITCH_TOLERANCE_DEG      2.0f
-#define GIMBAL_LOWER_PITCH_TOLERANCE_RAD      0.01f
+#define GIMBAL_LOWER_PITCH_TOLERANCE_RAD      0.015f
 #define GIMBAL_YAW_TOLERANCE_DEG              2.0f
 
 // 到位判定要求对应速度低于该限值(rad/s)。
@@ -44,6 +45,12 @@
 #define GIMBAL_LOWER_SLOWDOWN_DISTANCE_RAD    0.05f
 #define GIMBAL_LOWER_FINAL_REF_RATE_RAD_S     0.55f
 #define GIMBAL_REF_MAX_DT_S                   0.02f
+
+// Yaw 机械回中中位低通滤波与平滑斜坡（抑制 19.34 Hz 编码器侧转轴扭转共振耦合）。
+#define GIMBAL_YAW_CENTER_LPF_RC_S            0.08f
+#define GIMBAL_YAW_CENTER_REF_RATE_DEG_S      180.0f
+#define GIMBAL_YAW_CENTER_SLOWDOWN_DEG        15.0f
+#define GIMBAL_YAW_CENTER_FINAL_RATE_DEG_S    45.0f
 
 // 到位条件持续时间及动作超时时间。
 #define GIMBAL_STABLE_TIME_MS                 100U
@@ -60,6 +67,9 @@ typedef struct
     gimbal_fold_state_e state;
     fold_step_e step;
     bool active;
+    bool yaw_center_tracking;
+    float yaw_center_target_deg;
+    float yaw_center_ref_deg;
     float lower_ref;
     uint32_t action_start;
     uint32_t last_run;
@@ -139,6 +149,7 @@ static void UpdateFoldState(uint32_t now)
     {
         fold_ctrl.state = next_state;
         fold_ctrl.step = FOLD_STEP_LEVEL_UPPER_PITCH;
+        fold_ctrl.yaw_center_tracking = false;
         fold_ctrl.lower_ref = fold_ctrl.active ?
             lower_pitch_motor->pid_ref : lower_pitch_motor->measure.control_position;
         fold_ctrl.upper_stable.tracking = false;
@@ -152,12 +163,34 @@ static void UpdateFoldState(uint32_t now)
     fold_ctrl.active = true;
 }
 
-static void HoldYawCenter(void)
+static void HoldYawCenter(uint32_t now)
 {
     // 编码器只用于机械回中误差；角度/速度闭环仍取 IMU。
+    // 对中位世界坐标施加 2Hz 一阶低通滤波以滤除 19.34Hz 转轴扭转共振，
+    // 并配合平滑斜坡消除进入回中瞬间的阶跃力矩冲击。
     const float offset = theta_format(yaw_motor->measure.angle_single_round -
                                       GIMBAL_YAW_MECHANICAL_CENTER_DEG);
-    DMMotorSetRef(yaw_motor, gimbal_IMU_data->YawTotalAngle - offset);
+    const float raw_center_imu = gimbal_IMU_data->YawTotalAngle - offset;
+    if (!fold_ctrl.yaw_center_tracking)
+    {
+        fold_ctrl.yaw_center_target_deg = raw_center_imu;
+        fold_ctrl.yaw_center_ref_deg = gimbal_IMU_data->YawTotalAngle;
+        fold_ctrl.yaw_center_tracking = true;
+    }
+    else
+    {
+        const float dt = float_constrain(
+            (float)(uint32_t)(now - fold_ctrl.last_run) * 0.001f,
+            0.0f, GIMBAL_REF_MAX_DT_S);
+        const float alpha = dt / (GIMBAL_YAW_CENTER_LPF_RC_S + dt);
+        fold_ctrl.yaw_center_target_deg += alpha * (raw_center_imu - fold_ctrl.yaw_center_target_deg);
+        const float rem = fold_ctrl.yaw_center_target_deg - fold_ctrl.yaw_center_ref_deg;
+        const float ref_rate = float_constrain(
+            GIMBAL_YAW_CENTER_REF_RATE_DEG_S * fabsf(rem) / GIMBAL_YAW_CENTER_SLOWDOWN_DEG,
+            GIMBAL_YAW_CENTER_FINAL_RATE_DEG_S, GIMBAL_YAW_CENTER_REF_RATE_DEG_S);
+        fold_ctrl.yaw_center_ref_deg += float_constrain(rem, -ref_rate * dt, ref_rate * dt);
+    }
+    DMMotorSetRef(yaw_motor, fold_ctrl.yaw_center_ref_deg);
     DMMotorEnable(yaw_motor);
 }
 
@@ -175,15 +208,19 @@ static void RunTransition(uint32_t now, float lower_target,
     {
         fold_ctrl.lower_ref = lower_pitch_motor->measure.control_position;
         fold_ctrl.step = FOLD_STEP_LEVEL_UPPER_PITCH;
+        fold_ctrl.yaw_center_tracking = false;
         fold_ctrl.upper_stable.tracking = false;
         fold_ctrl.yaw_stable.tracking = false;
         fold_ctrl.finish_stable.tracking = false;
     }
 
     if (center_yaw && fold_ctrl.step != FOLD_STEP_LEVEL_UPPER_PITCH)
-        HoldYawCenter();
+        HoldYawCenter(now);
     else
+    {
+        fold_ctrl.yaw_center_tracking = false;
         DMMotorStop(yaw_motor);
+    }
 
     if (fold_ctrl.step == FOLD_STEP_LEVEL_UPPER_PITCH)
     {
@@ -260,22 +297,24 @@ void GimbalInit(void)
         },
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = 0.2f,
+                /* 2026-12-30 静态辨识终版标准档（旧值：Kp=0.2f, MaxOut=5.0f） */
+                .Kp = 0.25f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit |
                            PID_Derivative_On_Measurement,
                 .IntegralLimit = 100.0f,
-                .MaxOut = 5.0f,
+                .MaxOut = 6.0f,
             },
             .speed_PID = {
-                .Kp = 0.5f,
-                .Ki = 0.0f,
+                /* 2026-12-30 静态辨识终版标准档（旧值：Kp=0.5f, Ki=0.0f, IntegralLimit=150.0f） */
+                .Kp = 1.50f,
+                .Ki = 9.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit |
                            PID_Derivative_On_Measurement,
-                .IntegralLimit = 150.0f,
+                .IntegralLimit = 2.0f,
                 .MaxOut = 5.0f,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->YawTotalAngle,
@@ -437,7 +476,7 @@ void GimbalTask(void)
                           LOWER_PITCH_DEPLOY, GIMBAL_DEPLOYED, false);
         else if (fold_ctrl.state == GIMBAL_FOLDED)
         {
-            HoldYawCenter();
+            HoldYawCenter(now);
             DMMotorEnable(upper_pitch_motor);
             DMMotorSetRef(upper_pitch_motor, GIMBAL_FOLD_UPPER_PITCH_TARGET_DEG);
             SetLowerPitchRef(fold_ctrl.state == GIMBAL_FOLDED ?
@@ -446,6 +485,7 @@ void GimbalTask(void)
         }
         else
         {
+            fold_ctrl.yaw_center_tracking = false;
             DMMotorEnable(yaw_motor);
             DMMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw);
             DMMotorEnable(upper_pitch_motor);
@@ -468,6 +508,7 @@ void GimbalTask(void)
         DMMotorStop(lower_pitch_motor);
         DMMotorStop(upper_pitch_motor);
         fold_ctrl.active = false;
+        fold_ctrl.yaw_center_tracking = false;
         fold_ctrl.state = gimbal_cmd_recv.request_mode == GIMBAL_REQUEST_DEPLOY ?
             GIMBAL_UNFOLDING : GIMBAL_FOLDING;
 
