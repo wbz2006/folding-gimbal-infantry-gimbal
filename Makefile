@@ -108,6 +108,7 @@ bsp/spi/bsp_spi.c \
 bsp/iic/bsp_iic.c \
 bsp/can/bsp_can.c \
 bsp/usart/bsp_usart.c \
+bsp/usb/bsp_usb.c \
 bsp/log/bsp_log.c \
 bsp/bsp_tools.c \
 modules/algorithm/controller.c \
@@ -115,6 +116,7 @@ modules/algorithm/kalman_filter.c \
 modules/algorithm/QuaternionEKF.c \
 modules/algorithm/crc8.c \
 modules/algorithm/crc16.c \
+modules/algorithm/vision_crc.c \
 modules/algorithm/user_lib.c \
 modules/bluetooth/HC05.c \
 modules/BMI088/bmi088.c \
@@ -122,6 +124,7 @@ modules/imu/BMI088driver.c \
 modules/imu/BMI088Middleware.c \
 modules/imu/ins_task.c \
 modules/master_machine/master_process.c \
+modules/master_machine/vision_controller.c \
 modules/master_machine/seasky_protocol.c \
 modules/motor/DJImotor/dji_motor.c \
 modules/motor/HTmotor/HT04.c \
@@ -228,6 +231,7 @@ C_INCLUDES =  \
 -Ibsp/dwt \
 -Ibsp/can \
 -Ibsp/usart \
+-Ibsp/usb \
 -Ibsp/gpio \
 -Ibsp/spi \
 -Ibsp/iic \

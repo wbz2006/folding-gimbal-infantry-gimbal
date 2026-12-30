@@ -1,114 +1,186 @@
 #ifndef MASTER_PROCESS_H
 #define MASTER_PROCESS_H
 
+#include <stdint.h>
 #include "bsp_usart.h"
-#include "seasky_protocol.h"
 
-#define VISION_RECV_SIZE 18u // 当前为固定值,36字节
-#define VISION_SEND_SIZE 36u
-
-#pragma pack(1)
+/* 保留原枚举定义，确保 application/robot_def.h 与双板 CAN 协议 ABI 完全兼容。 */
 typedef enum
 {
-	NO_FIRE = 0,
-	AUTO_FIRE = 1,
-	AUTO_AIM = 2
-} Fire_Mode_e;
-
-typedef enum
-{
-	NO_TARGET = 0,
-	TARGET_CONVERGING = 1,
-	READY_TO_FIRE = 2
-} Target_State_e;
-
-typedef enum
-{
-	NO_TARGET_NUM = 0,
-	HERO1 = 1,
-	ENGINEER2 = 2,
-	INFANTRY3 = 3,
-	INFANTRY4 = 4,
-	INFANTRY5 = 5,
-	OUTPOST = 6,
-	SENTRY = 7,
-	BASE = 8
-} Target_Type_e;
-
-typedef struct
-{
-	Fire_Mode_e fire_mode;
-	Target_State_e target_state;
-	Target_Type_e target_type;
-
-	float pitch;
-	float yaw;
-} Vision_Recv_s;
-
-typedef enum
-{
-	COLOR_NONE = 0,
-	COLOR_BLUE = 1,
-	COLOR_RED = 2,
+    COLOR_NONE = 0,
+    COLOR_BLUE = 1,
+    COLOR_RED = 2,
 } Enemy_Color_e;
 
 typedef enum
 {
-	VISION_MODE_AIM = 0,
-	VISION_MODE_SMALL_BUFF = 1,
-	VISION_MODE_BIG_BUFF = 2
+    VISION_MODE_AIM = 0,
+    VISION_MODE_SMALL_BUFF = 1,
+    VISION_MODE_BIG_BUFF = 2,
 } Work_Mode_e;
 
 typedef enum
 {
-	BULLET_SPEED_NONE = 0,
-	BIG_AMU_10 = 10,
-	SMALL_AMU_15 = 15,
-	BIG_AMU_16 = 16,
-	SMALL_AMU_18 = 18,
-	SMALL_AMU_30 = 30,
+    BULLET_SPEED_NONE = 0,
+    BIG_AMU_10 = 10,
+    SMALL_AMU_15 = 15,
+    BIG_AMU_16 = 16,
+    SMALL_AMU_18 = 18,
+    SMALL_AMU_30 = 30,
 } Bullet_Speed_e;
 
+/* 同济 SP 固定帧协议常量（帧头 'S' 'P'，线协议为弧度制） */
+#define VISION_SP_HEAD_0 0x53u
+#define VISION_SP_HEAD_1 0x50u
+#define VISION_SP_WIRE_ANGLE_IS_RAD 1
+#define VISION_DMA_RECV_SIZE 255u
+#define VISION_DEFAULT_BULLET_SPEED_MPS 23.0f
+#define VISION_OFFLINE_TIMEOUT_MS 300u
+
+typedef enum
+{
+    VISION_SP_MODE_IDLE = 0,
+    VISION_SP_MODE_AIM = 1,
+    VISION_SP_MODE_SMALL_BUFF = 2,
+    VISION_SP_MODE_BIG_BUFF = 3,
+} Vision_SP_Mode_e;
+
+typedef enum
+{
+    VISION_RX_MODE_IDLE = 0,
+    VISION_RX_MODE_CONTROL = 1,
+    VISION_RX_MODE_CONTROL_AND_FIRE = 2,
+} Vision_Rx_Mode_e;
+
+#pragma pack(push, 1)
+
+/* 下位机 -> 视觉，固定 43 字节，线协议使用弧度制。 */
 typedef struct
 {
-	Enemy_Color_e enemy_color;
-	Work_Mode_e work_mode;
-	Bullet_Speed_e bullet_speed;
-
-	float yaw;
-	float pitch;
-	float roll;
+    uint8_t header[2];
+    uint8_t mode;
+    float q[4];
+    float yaw;
+    float yaw_vel;
+    float pitch;
+    float pitch_vel;
+    float bullet_speed;
+    uint16_t bullet_count;
+    uint16_t checksum;
 } Vision_Send_s;
-#pragma pack()
+
+/* 视觉 -> 下位机，固定 29 字节，线协议使用弧度制。 */
+typedef struct
+{
+    uint8_t header[2];
+    uint8_t mode;
+    float yaw;
+    float yaw_vel;
+    float yaw_acc;
+    float pitch;
+    float pitch_vel;
+    float pitch_acc;
+    uint16_t checksum;
+} Vision_Recv_s;
+
+#pragma pack(pop)
+
+/* 解码后运行时数据保持自然对齐（单位已转换为 deg / deg/s / deg/s^2），禁止直接对 packed 线帧执行 FPU 运算。 */
+typedef struct
+{
+    uint8_t mode;
+    float yaw;
+    float yaw_vel;
+    float yaw_acc;
+    float pitch;
+    float pitch_vel;
+    float pitch_acc;
+} Vision_Recv_Data_s;
+
+/* 板内开火上升沿事件元数据，与接收帧共享同一顺序锁。 */
+typedef struct
+{
+    uint32_t sequence;
+    uint32_t rx_tick_ms;
+} Vision_Fire_Event_s;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(Vision_Send_s) == 43, "Vision_Send_s must be 43 bytes");
+_Static_assert(sizeof(Vision_Recv_s) == 29, "Vision_Recv_s must be 29 bytes");
+_Static_assert(sizeof(Vision_Recv_Data_s) == 28, "Vision_Recv_Data_s alignment mismatch");
+#endif
+
+#define VISION_RECV_SIZE ((uint8_t)sizeof(Vision_Recv_s))
+#define VISION_SEND_SIZE ((uint8_t)sizeof(Vision_Send_s))
+
+extern volatile uint32_t vision_debug_rx_callback_cnt;
+extern volatile uint32_t vision_debug_header_fail_cnt;
+extern volatile uint32_t vision_debug_crc_fail_cnt;
+extern volatile uint32_t vision_debug_mode_fail_cnt;
+extern volatile uint32_t vision_debug_value_fail_cnt;
+extern volatile uint32_t vision_debug_parse_ok_cnt;
+extern volatile uint8_t vision_debug_last_header;
+extern volatile uint8_t vision_debug_last_flags;
+extern volatile uint8_t vision_debug_last_mode;
+extern volatile float vision_debug_last_yaw;
+extern volatile float vision_debug_last_pitch;
+extern volatile float vision_debug_last_yaw_vel;
+extern volatile uint32_t vision_debug_tx_attempt_cnt;
+extern volatile uint32_t vision_debug_tx_send_cnt;
+extern volatile uint32_t vision_debug_tx_busy_skip_cnt;
+extern volatile uint32_t vision_debug_tx_null_skip_cnt;
 
 /**
- * @brief 调用此函数初始化和视觉的串口通信
- *
- * @param handle 用于和视觉通信的串口handle(C板上一般为USART1,丝印为USART2,4pin)
+ * @brief 初始化视觉通信链路（UART 模式传 UART_HandleTypeDef*，USB VCP 模式传 NULL）
  */
-Vision_Recv_s *VisionInit(UART_HandleTypeDef *_handle);
+Vision_Recv_Data_s *VisionInit(void *comm_handle);
 
 /**
- * @brief 发送视觉数据
- *
+ * @brief 设置视觉发送模式与实测弹速（m/s；越界自动回退 VISION_DEFAULT_BULLET_SPEED_MPS）
  */
-void VisionSend();
+void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, float bullet_speed);
 
 /**
- * @brief 设置视觉发送标志位
- *
- * @param enemy_color
- * @param work_mode
- * @param bullet_speed
+ * @brief 设置累计发弹计数（写入上行帧 bullet_count 字段）
  */
-void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed);
+void VisionSetBulletCount(uint16_t bullet_count);
 
 /**
- * @brief 设置发送数据的姿态部分
- *
- * @param yaw
- * @param pitch
+ * @brief 底层姿态打包接口：yaw/pitch/roll 单位 deg，角速度 deg/s，quaternion 为云台体->视觉世界系 q(wxyz)
  */
-void VisionSetAltitude(float yaw, float pitch, float roll);
+void VisionSetAltitude(float yaw, float pitch, float roll, float yaw_vel,
+                       float pitch_vel, const float quaternion[4]);
 
-#endif // !MASTER_PROCESS_H
+/**
+ * @brief 推荐发送入口：输入 INS 原子快照的 q(wxyz) 与机体系 gyro(rad/s)，按本车默认安装预设转换并打包
+ */
+void VisionSetIMUAltitude(const float imu_quaternion[4], const float imu_gyro[3]);
+
+/**
+ * @brief 计算 CRC16 并通过 USB VCP 或 UART DMA 发出 43 字节上行帧
+ */
+void VisionSend(void);
+
+/**
+ * @brief 检查视觉链路是否在线（首次有效帧前保持离线，超时自动离线）
+ */
+uint8_t VisionIsOnline(void);
+
+/**
+ * @brief 无撕裂复制最新视觉帧数据
+ */
+uint8_t VisionGetSnapshot(Vision_Recv_Data_s *snapshot, uint32_t *frame_id);
+
+/**
+ * @brief 无撕裂复制最新视觉帧数据及接收时间戳（HAL_GetTick 毫秒）
+ */
+uint8_t VisionGetTimedSnapshot(Vision_Recv_Data_s *snapshot, uint32_t *frame_id,
+                               uint32_t *rx_tick_ms);
+
+/**
+ * @brief 无撕裂复制最新视觉帧数据、接收时间戳及最近一次 mode 进入 2 的上升沿开火事件
+ */
+uint8_t VisionGetFireSnapshot(Vision_Recv_Data_s *snapshot, uint32_t *frame_id,
+                              uint32_t *rx_tick_ms, Vision_Fire_Event_s *fire_event);
+
+#endif /* MASTER_PROCESS_H */

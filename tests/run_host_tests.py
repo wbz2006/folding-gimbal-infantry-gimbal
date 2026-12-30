@@ -60,6 +60,11 @@ run('imu_ekf', [ROOT/'tests/imu_ekf_test.c', ROOT/'modules/imu/BMI088driver.c',
     ['-I'+str(ROOT/'tests/imu_stubs')])
 run('heat_control', [ROOT/'tests/heat_control_test.c', ROOT/'modules/heat_control/heat_control.c',
                      ROOT/'modules/message_center/message_center.c'])
+run('vision_isolated', [ROOT/'tests/vision_isolated_test.c',
+                        ROOT/'modules/algorithm/vision_crc.c',
+                        ROOT/'modules/master_machine/master_process.c',
+                        ROOT/'modules/master_machine/vision_controller.c',
+                        ROOT/'modules/daemon/daemon.c'])
 run('referee_heat', [ROOT/'tests/referee_heat_test.c', CHASSIS/'modules/referee/crc_ref.c',
                      CHASSIS/'modules/daemon/daemon.c'],
     ['-DREFEREE_SOURCE="'+(CHASSIS/'modules/referee/rm_referee.c').as_posix()+'"',
