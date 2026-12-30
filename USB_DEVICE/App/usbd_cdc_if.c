@@ -95,7 +95,9 @@ uint8_t UserRxBufferHS[APP_RX_DATA_SIZE];
 uint8_t UserTxBufferHS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
-
+static volatile USBCallback tx_cbk;
+static volatile USBCallback rx_cbk;
+static volatile USBResetCallback reset_cbk;
 /* USER CODE END PRIVATE_VARIABLES */
 
 /**
@@ -157,6 +159,11 @@ static int8_t CDC_Init_HS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceHS, UserTxBufferHS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, UserRxBufferHS);
+  USBResetCallback cbk = reset_cbk;
+  if (cbk != NULL)
+  {
+    cbk();
+  }
   return (USBD_OK);
   /* USER CODE END 8 */
 }
@@ -169,6 +176,11 @@ static int8_t CDC_Init_HS(void)
 static int8_t CDC_DeInit_HS(void)
 {
   /* USER CODE BEGIN 9 */
+  USBResetCallback cbk = reset_cbk;
+  if (cbk != NULL)
+  {
+    cbk();
+  }
   return (USBD_OK);
   /* USER CODE END 9 */
 }
@@ -264,6 +276,13 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 11 */
+  /* 先在 OUT 端点维持 NAK 期间完成字节流解析，再 re-arm 接收下一包，防止高包率覆写缓冲。 */
+  USBCallback cbk = rx_cbk;
+  if (cbk != NULL && Len != NULL)
+  {
+    uint32_t rx_len = (*Len <= APP_RX_DATA_SIZE) ? *Len : APP_RX_DATA_SIZE;
+    cbk((uint16_t)rx_len);
+  }
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceHS);
   return (USBD_OK);
@@ -281,7 +300,15 @@ uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len)
 {
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 12 */
+  if (Buf == NULL || Len == 0U || hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED)
+  {
+    return USBD_FAIL;
+  }
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
+  if (hcdc == NULL)
+  {
+    return USBD_FAIL;
+  }
   if (hcdc->TxState != 0){
     return USBD_BUSY;
   }
@@ -308,14 +335,27 @@ static int8_t CDC_TransmitCplt_HS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 14 */
   UNUSED(Buf);
-  UNUSED(Len);
   UNUSED(epnum);
+  USBCallback cbk = tx_cbk;
+  if (cbk != NULL && Len != NULL)
+  {
+    cbk((uint16_t)(*Len));
+  }
   /* USER CODE END 14 */
   return result;
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
-
+uint8_t *CDCInitRxbufferNcallback(USBCallback transmit_cbk, USBCallback recv_cbk, USBResetCallback reset_callback)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  tx_cbk = transmit_cbk;
+  rx_cbk = recv_cbk;
+  reset_cbk = reset_callback;
+  __set_PRIMASK(primask);
+  return UserRxBufferHS;
+}
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
 /**

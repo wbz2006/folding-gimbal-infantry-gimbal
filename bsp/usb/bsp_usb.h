@@ -20,6 +20,7 @@ typedef struct
 {
     USBCallback tx_cbk;
     USBCallback rx_cbk;
+    USBResetCallback reset_cbk;
 } USB_Init_Config_s;
 
 /* @note 虚拟串口的波特率/校验位/数据位等动态可变,取决于上位机的设定 */
@@ -27,4 +28,4 @@ typedef struct
 
 uint8_t *USBInit(USB_Init_Config_s usb_conf); // bsp初始化时调用会重新枚举设备
 
-void USBTransmit(uint8_t *buffer, uint16_t len); // 通过usb发送数据
+uint8_t USBTransmit(uint8_t *buffer, uint16_t len); // 通过usb发送数据,返回USBD_OK/USBD_BUSY/USBD_FAIL

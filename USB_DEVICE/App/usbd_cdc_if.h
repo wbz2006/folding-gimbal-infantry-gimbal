@@ -64,7 +64,8 @@
   */
 
 /* USER CODE BEGIN EXPORTED_TYPES */
-
+typedef void (*USBCallback)(uint16_t len);
+typedef void (*USBResetCallback)(void);
 /* USER CODE END EXPORTED_TYPES */
 
 /**
@@ -108,7 +109,7 @@ extern USBD_CDC_ItfTypeDef USBD_Interface_fops_HS;
 uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len);
 
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
-
+uint8_t *CDCInitRxbufferNcallback(USBCallback transmit_cbk, USBCallback recv_cbk, USBResetCallback reset_callback);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**
