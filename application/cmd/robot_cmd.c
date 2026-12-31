@@ -15,6 +15,7 @@
 // app
 #include "robot_def.h"
 #include "robot_cmd.h"
+#include "gimbal.h"
 // module
 #include "remote_control.h"
 #include "vtx_control.h"
@@ -78,6 +79,7 @@ static Publisher_t *heat_data_pub;
 static VisionControllerInstance vision_ctrl;
 static Publisher_t *gimbal_vision_ff_pub;
 static Gimbal_Vision_FF_s gimbal_vision_ff_send;
+static Vision_Ctrl_Output_s vision_last_out;
 static bool vision_aim_last;
 static bool dbus_estop_latched;
 
@@ -111,6 +113,8 @@ void RobotCMDInit()
     vision_cfg.pitch_min_deg = PITCH_MIN_ANGLE;
     vision_cfg.pitch_max_deg = PITCH_MAX_ANGLE;
     vision_cfg.fire_policy = VISION_FIRE_POLICY_MODE2_LEVEL;
+    /* 2026-12-31 自旋装甲板实测：上位机 MPC 切板 acc_ff 峰值达 ±50 rad/s^2 且 38% 与追赶方向反向，先置 0 禁用 */
+    vision_cfg.yaw_acc_ff_gain = 0.0f;
     VisionControllerInit(&vision_ctrl, &vision_cfg);
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
@@ -160,6 +164,7 @@ void RobotCMDInit()
     normal_chassis_mode = CHASSIS_NO_FOLLOW;
     gimbal_request_mode = gimbal_cmd_send.request_mode;
     memset(&gimbal_vision_ff_send, 0, sizeof(gimbal_vision_ff_send));
+    memset(&vision_last_out, 0, sizeof(vision_last_out));
     vision_aim_last = false;
     dbus_estop_latched = false;
     robot_state = ROBOT_STOP;
@@ -364,6 +369,7 @@ static void ArbitrateControlOutput(bool vtx_online, bool rc_online)
     };
     Vision_Ctrl_Output_s vision_out;
     VisionControllerUpdateFromMaster(&vision_ctrl, &vision_fb, &vision_out);
+    vision_last_out = vision_out;
     memset(&gimbal_vision_ff_send, 0, sizeof(gimbal_vision_ff_send));
 
     // Yaw 目标重同步(满足任一)：首次运行 / Yaw 权限边沿 / 进出自瞄边沿 / 系统禁用 / 形态完成边沿。
@@ -549,7 +555,42 @@ void RobotCMDTask()
     VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, bullet_mps);
     VisionSend();
 
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+    Vision_Recv_Data_s rx_snap = {0};
+    uint32_t rx_frame_id = 0U;
+    uint32_t rx_tick_ms = 0U;
+    (void)VisionGetTimedSnapshot(&rx_snap, &rx_frame_id, &rx_tick_ms);
+    Gimbal_Yaw_Debug_s yaw_dbg = {0};
+    GimbalGetYawDebugSnapshot(&yaw_dbg);
+    const uint32_t now_ms = HAL_GetTick();
+    const uint8_t vis_online = VisionIsOnline();
+    const uint8_t flags = (uint8_t)((vis_online ? 1U : 0U) |
+                                    (vision_aim_last ? 2U : 0U) |
+                                    (vision_last_out.tracking_valid ? 4U : 0U) |
+                                    (vision_last_out.fire_active ? 8U : 0U));
+    const float yaw_actual = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+    const Vision_Yaw_Diag_s yaw_diag = {
+        .timestamp_ms = (float)now_ms,
+        .yaw_target_deg = gimbal_cmd_send.yaw,
+        .yaw_actual_deg = yaw_actual,
+        .yaw_err_deg = gimbal_cmd_send.yaw - yaw_actual,
+        .yaw_vel_actual_rad_s = gimbal_fetch_data.gimbal_imu_data.Gyro[2],
+        .yaw_vel_ff_rad_s = gimbal_vision_ff_send.active ? gimbal_vision_ff_send.yaw_speed_ff_rad_s : 0.0f,
+        .yaw_acc_ff_rad_s2 = gimbal_vision_ff_send.active ? gimbal_vision_ff_send.yaw_acc_ff_rad_s2 : 0.0f,
+        .yaw_speed_ref_rad_s = yaw_dbg.angle_pid_out + yaw_dbg.yaw_speed_ff,
+        .yaw_speed_pid_out_nm = yaw_dbg.speed_pid_out,
+        .yaw_torque_ff_nm = yaw_dbg.yaw_torque_ff,
+        .yaw_torque_meas_nm = yaw_dbg.torque_meas,
+        .vision_rx_yaw_deg = rx_snap.yaw,
+        .vision_rx_mode = (float)rx_snap.mode,
+        .vision_flags = (float)flags,
+        .vision_frame_age_ms = (rx_frame_id > 0U) ? (float)(now_ms - rx_tick_ms) : -1.0f,
+        .vision_parse_ok_cnt = (float)vision_debug_parse_ok_cnt,
+    };
+    VisionTelemetryPollYawDiag(&yaw_diag);
+#else
     Vision_Tx_Debug_s tx_dbg_copy;
     VisionGetTxDebugSnapshot(&tx_dbg_copy);
     VisionTelemetryPoll(ins_ok ? &ins_att : NULL, &tx_dbg_copy);
+#endif
 }

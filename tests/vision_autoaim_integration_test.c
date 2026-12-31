@@ -48,6 +48,15 @@ static Publisher_t *shoot_test_pub;
 #define NEAR(a, b, tol) assert(fabsf((a) - (b)) <= (tol))
 #define DEG2RAD 0.01745329252f
 
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+static float read_le_f32(const uint8_t *buf)
+{
+    float v = 0.0f;
+    memcpy(&v, buf, sizeof(v));
+    return v;
+}
+#endif
+
 uint32_t HAL_GetTick(void) { return now_ms; }
 uint32_t __get_PRIMASK(void) { return 0u; }
 void __disable_irq(void) {}
@@ -271,7 +280,11 @@ int main(void)
     assert(lower_pitch_motor->mit_config.position_des > 0.080f);
     assert(usb_tx_cnt >= usb_before + 4u && usb_tx_last_len == 43u);
     assert(Vision_Verify_CRC16_Check_Sum(usb_tx_last, 43u) == 1u);
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+    assert(uart7_tx_cnt == u7_before + 2u && uart7_last_len == 68u);
+#else
     assert(uart7_tx_cnt == u7_before + 1u && uart7_last_len == 68u);
+#endif
     assert(uart7_last_frame[64] == 0x00u && uart7_last_frame[67] == 0x7Fu);
 
     /* 持续 100 周期 (500ms) 后温和斜坡最终平滑收敛到 0.0 rad */
@@ -356,6 +369,7 @@ int main(void)
     /* 收到视觉 mode=2（跟踪并开火）：遥控左上档全自动连发，按 VISION_TEST_BYPASS_HEAT_WHEN_INVALID 编译期开关仲裁无裁判热控 */
     feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 60.0f, 0.0f, -6.0f, 0.0f, 0.0f);
     tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
     assert(shoot_cmd_send.friction_mode == FRICTION_ON);
     assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
 #if VISION_TEST_BYPASS_HEAT_WHEN_INVALID
@@ -363,11 +377,47 @@ int main(void)
 #else
     NEAR(shoot_cmd_send.shoot_rate, 0.0f, 1e-3f);
 #endif
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+    /* 核验 100 Hz 自瞄 Yaw 诊断帧 16 路内容 */
+    NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
+    NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */
+    NEAR(read_le_f32(uart7_last_frame + 12u), 15.0f, 1e-2f);             /* ch4 yaw_err */
+    NEAR(read_le_f32(uart7_last_frame + 20u), 60.0f * DEG2RAD, 1e-2f);   /* ch6 yaw_vel_ff */
+    assert(read_le_f32(uart7_last_frame + 36u) > 0.1f);                  /* ch10 yaw_torque_ff */
+    NEAR(read_le_f32(uart7_last_frame + 44u), 25.0f, 1e-2f);             /* ch12 rx_yaw */
+    NEAR(read_le_f32(uart7_last_frame + 48u), 2.0f, 1e-4f);              /* ch13 rx_mode */
+    NEAR(read_le_f32(uart7_last_frame + 52u), 15.0f, 1e-4f);             /* ch14 flags=online|aim|track|fire */
+    assert(read_le_f32(uart7_last_frame + 60u) >= 3.0f);                 /* ch16 parse_ok_cnt */
+#endif
 
-    /* 3.1 退出自瞄时必须同步重同步 Pitch 到当前 IMU.Pitch，防止残留旧视觉 Pitch 目标引发枪口阶跃 */
+    /* 3.05 切板大误差反向前馈防护（实机小陀螺问题回归）：
+     *      - 上位机 acc_ff 默认增益为 0，+35 rad/s^2 尖峰不得污染力矩前馈；
+     *      - 当 |err| >= 2.0 deg（目标切板至 0.0 deg，err = -10 deg）而上位机发反向 +100 deg/s vel_ff 时，
+     *        反向速度前馈必须被屏蔽，绝不产生正向倒车力矩；
+     *      - 当进入平滑跟踪带 |err| < 2.0 deg（err = -1.0 deg）时，vel_ff 正常生效。 */
+    feed_sp_vision(VISION_RX_MODE_CONTROL, 0.0f, 100.0f, 2000.0f, -6.0f, 0.0f, 0.0f);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    NEAR(gimbal_vision_ff_send.yaw_acc_ff_rad_s2, 0.0f, 1e-5f);
+    NEAR(yaw_speed_feedforward, 0.0f, 1e-5f);
+    assert(yaw_torque_feedforward <= 1e-5f);
+
+    feed_sp_vision(VISION_RX_MODE_CONTROL, 9.0f, 30.0f, 2000.0f, -6.0f, 0.0f, 0.0f); /* |err|=1.0deg < 2.0deg */
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    NEAR(gimbal_vision_ff_send.yaw_acc_ff_rad_s2, 0.0f, 1e-5f);
+    NEAR(yaw_speed_feedforward, 30.0f * DEG2RAD, 1e-3f);
+    assert(yaw_torque_feedforward > 0.05f);
+
+    /* 3.1 退出自瞄时必须同步重同步 Pitch 到当前 IMU.Pitch，防止残留旧视觉 Pitch 目标引发枪口阶跃；
+     *     同时非自瞄展开态不得按实测 Gyro[2] 硬开关 ±0.13 N*m 注入正反馈力矩（防低摩擦角 4.3Hz 极限环自抖）。 */
     imu.Pitch = 2.5f;
+    imu.Gyro[2] = 0.15f;
     tick_all(0.0f, true, RC_SW_MID, RC_SW_MID, 0, false, 0, 0, 0);
     NEAR(gimbal_cmd_send.pitch, 2.5f, 1e-3f);
+    NEAR(yaw_torque_feedforward, 0.0f, 1e-5f);
+    imu.Gyro[2] = -0.15f;
+    tick_all(0.0f, true, RC_SW_MID, RC_SW_MID, 0, false, 0, 0, 0);
+    NEAR(yaw_torque_feedforward, 0.0f, 1e-5f);
+    imu.Gyro[2] = 0.0f;
 
     /* 4. 图传高优先级随时打断遥控器（即使遥控器在左中档，图传一上线立刻接管 WASD、键鼠与右键自瞄） */
     /* 先触发图传 Key_E 选定 LOAD_1_BULLET 并按左键，使 shoot_cmd_send 带有图传 bullet_speed 与 LOAD_1_BULLET */

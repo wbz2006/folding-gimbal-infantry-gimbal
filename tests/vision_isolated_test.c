@@ -330,10 +330,44 @@ static void test_master_process_sp_protocol(void)
     TEST_ASSERT_NEAR(read_le_float(jf_buf + 32u), cosf(half_pitch), 1e-5f);
     TEST_ASSERT_NEAR(read_le_float(jf_buf + 56u), 10.0f * TEST_DEG_TO_RAD, 1e-5f);
 
-    /* 4 分频 50 Hz 触发校验 */
+    /* 4 分频 50 Hz 触发校验 (IMU 标定模式) */
     mock_uart7_tx_count = 0u;
     for (int i = 0; i < 4; ++i)
         VisionTelemetryPoll(&mock_att, &tx_copy);
+    assert(mock_uart7_tx_count == 1u && mock_uart7_last_len == 68u);
+
+    /* 1.2 自瞄 Yaw 闭环 16 路诊断帧打包与 2 分频 100 Hz 触发校验 */
+    Vision_Yaw_Diag_s mock_diag = {
+        .timestamp_ms = 1234.0f,
+        .yaw_target_deg = 385.0f,
+        .yaw_actual_deg = 370.0f,
+        .yaw_err_deg = 15.0f,
+        .yaw_vel_actual_rad_s = 1.25f,
+        .yaw_vel_ff_rad_s = 1.05f,
+        .yaw_acc_ff_rad_s2 = 2.5f,
+        .yaw_speed_ref_rad_s = 4.8f,
+        .yaw_speed_pid_out_nm = 1.8f,
+        .yaw_torque_ff_nm = 0.25f,
+        .yaw_torque_meas_nm = 2.0f,
+        .vision_rx_yaw_deg = 25.0f,
+        .vision_rx_mode = 2.0f,
+        .vision_flags = 15.0f,
+        .vision_frame_age_ms = 8.0f,
+        .vision_parse_ok_cnt = 99.0f,
+    };
+    memset(jf_buf, 0, sizeof(jf_buf));
+    assert(VisionTelemetryBuildYawDiagJustFloat(&mock_diag, jf_buf) == VISION_TELEMETRY_FRAME_SIZE);
+    assert(jf_buf[64] == 0x00u && jf_buf[65] == 0x00u && jf_buf[66] == 0x80u && jf_buf[67] == 0x7Fu);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 0u), 1234.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 4u), 385.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 12u), 15.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 36u), 0.25f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 52u), 15.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 60u), 99.0f, 1e-4f);
+
+    mock_uart7_tx_count = 0u;
+    for (int i = 0; i < 2; ++i)
+        VisionTelemetryPollYawDiag(&mock_diag);
     assert(mock_uart7_tx_count == 1u && mock_uart7_last_len == 68u);
 
     /* 2. USB 发送忙锁死与 reset_cbk 重枚举恢复 */

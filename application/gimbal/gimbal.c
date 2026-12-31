@@ -35,6 +35,7 @@
 #define GIMBAL_YAW_FF_KS_SMOOTH_RAD_S          (0.15f)
 #define GIMBAL_YAW_FF_TORQUE_LIMIT_NM          (2.5f)
 #define GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S        (6.0f)
+#define GIMBAL_YAW_FF_OPPOSE_GUARD_DEG         (2.0f)
 #define GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S (3.0f)
 
 /* 自瞄测试分支：固定展开态，急停时下 Pitch 在展开位安全窗口内温和斜坡撑住（防止下塌压断 USB 线）。 */
@@ -326,8 +327,8 @@ void GimbalInit(void)
         },
         .controller_param_init_config = {
             .angle_PID = {
-                /* 2026-12-30 静态辨识终版标准档（旧值：Kp=0.2f, MaxOut=5.0f） */
-                .Kp = 0.25f,
+                /* 2026-12-31 自旋装甲板自瞄实测提速（静态辨识基线 0.25f，内环稳定无共振，提高至 0.35f 缩短切板收敛） */
+                .Kp = 0.35f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.0f,
@@ -452,8 +453,7 @@ void GimbalTask(void)
 {
     const uint32_t now = HAL_GetTick();
     const bool command_received = SubGetMessage(gimbal_sub, &gimbal_cmd_recv);
-    if (!SubGetMessage(gimbal_vision_ff_sub, &gimbal_vision_ff_recv))
-        memset(&gimbal_vision_ff_recv, 0, sizeof(gimbal_vision_ff_recv));
+    (void)SubGetMessage(gimbal_vision_ff_sub, &gimbal_vision_ff_recv);
     const bool command_fields_valid =
         isfinite(gimbal_cmd_recv.yaw) && isfinite(gimbal_cmd_recv.pitch) &&
         (gimbal_cmd_recv.gimbal_mode == GIMBAL_IMU_MODE ||
@@ -462,6 +462,8 @@ void GimbalTask(void)
          gimbal_cmd_recv.request_mode == GIMBAL_REQUEST_DEPLOY);
     if (command_received && command_fields_valid)
         DaemonReload(gimbal_cmd_daemon);
+    if (!DaemonIsOnline(gimbal_cmd_daemon))
+        memset(&gimbal_vision_ff_recv, 0, sizeof(gimbal_vision_ff_recv));
 
     App_Fault_s *fault = &gimbal_feedback_data.fault;
     memset(fault, 0, sizeof(*fault));
@@ -546,23 +548,36 @@ void GimbalTask(void)
         else
         {
             fold_ctrl.yaw_center_tracking = false;
+            /* 2026-12-31 实机采数确认：展开态下按实测 Gyro[2] 硬开关 ±0.13 N*m 会在低摩擦角与速度 PID
+             * 刹车对抗形成 4.35 Hz (±0.35 deg) 极限环自抖；展开非自瞄态改由内环强积分 Ki=9.0 补偿静摩擦，
+             * 仅自瞄有效且前馈同向时由目标期望速度平滑注入 Kv/Ks 动力学前馈。 */
+            next_yaw_torque_ff = 0.0f;
             if (gimbal_vision_ff_recv.active &&
                 isfinite(gimbal_vision_ff_recv.yaw_speed_ff_rad_s) &&
                 isfinite(gimbal_vision_ff_recv.yaw_acc_ff_rad_s2) &&
                 isfinite(gimbal_vision_ff_recv.pitch_speed_ff_rad_s))
             {
-                yaw_speed_feedforward = float_constrain(
+                const float yaw_err_deg = gimbal_cmd_recv.yaw - gimbal_IMU_data->YawTotalAngle;
+                const float raw_yaw_vel_ff = float_constrain(
                     gimbal_vision_ff_recv.yaw_speed_ff_rad_s,
                     -GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S, GIMBAL_YAW_SPEED_FF_LIMIT_RAD_S);
+                /* 切板大误差 (|err| >= 2 deg) 下，若上位机速度前馈与追赶方向异号则屏蔽该拍，防止反向倒车。 */
+                const bool vel_ff_opposes_err =
+                    fabsf(yaw_err_deg) >= GIMBAL_YAW_FF_OPPOSE_GUARD_DEG &&
+                    (raw_yaw_vel_ff * yaw_err_deg < 0.0f);
+                yaw_speed_feedforward = vel_ff_opposes_err ? 0.0f : raw_yaw_vel_ff;
                 upper_pitch_speed_feedforward = float_constrain(
                     gimbal_vision_ff_recv.pitch_speed_ff_rad_s,
                     -GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S, GIMBAL_UPPER_PITCH_SPEED_FF_LIMIT_RAD_S);
-                next_yaw_torque_ff = float_constrain(
-                    GIMBAL_YAW_FF_KV_NM_PER_RAD_S * yaw_speed_feedforward +
-                        GIMBAL_YAW_FF_KA_NM_PER_RAD_S2 * gimbal_vision_ff_recv.yaw_acc_ff_rad_s2 +
-                        GIMBAL_YAW_RESISTANCE_FF_NM *
-                            tanhf(yaw_speed_feedforward / GIMBAL_YAW_FF_KS_SMOOTH_RAD_S),
-                    -GIMBAL_YAW_FF_TORQUE_LIMIT_NM, GIMBAL_YAW_FF_TORQUE_LIMIT_NM);
+                if (!vel_ff_opposes_err)
+                {
+                    next_yaw_torque_ff = float_constrain(
+                        GIMBAL_YAW_FF_KV_NM_PER_RAD_S * yaw_speed_feedforward +
+                            GIMBAL_YAW_FF_KA_NM_PER_RAD_S2 * gimbal_vision_ff_recv.yaw_acc_ff_rad_s2 +
+                            GIMBAL_YAW_RESISTANCE_FF_NM *
+                                tanhf(yaw_speed_feedforward / GIMBAL_YAW_FF_KS_SMOOTH_RAD_S),
+                        -GIMBAL_YAW_FF_TORQUE_LIMIT_NM, GIMBAL_YAW_FF_TORQUE_LIMIT_NM);
+                }
             }
             else
             {
@@ -674,4 +689,19 @@ void GimbalTask(void)
     gimbal_feedback_data.fold_state = fold_ctrl.state;
     gimbal_feedback_data.feedback_valid = DaemonIsFeedbackValid(gimbal_cmd_daemon);
     PubPushMessage(gimbal_pub, &gimbal_feedback_data);
+}
+
+void GimbalGetYawDebugSnapshot(Gimbal_Yaw_Debug_s *out)
+{
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (yaw_motor != NULL)
+    {
+        out->angle_pid_out = yaw_motor->angle_PID.Output;
+        out->speed_pid_out = yaw_motor->speed_PID.Output;
+        out->torque_meas = yaw_motor->measure.torque;
+    }
+    out->yaw_speed_ff = yaw_speed_feedforward;
+    out->yaw_torque_ff = yaw_torque_feedforward;
 }
