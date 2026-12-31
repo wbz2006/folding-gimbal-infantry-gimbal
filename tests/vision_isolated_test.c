@@ -287,7 +287,7 @@ static void test_master_process_sp_protocol(void)
     float half_pitch = 10.0f * TEST_DEG_TO_RAD * 0.5f;
     float imu_q[4] = {cosf(half_pitch), sinf(half_pitch), 0.0f, 0.0f};
     float imu_gyro[3] = {1.0f, 0.0f, 0.5f};
-    VisionSetFlag(COLOR_RED, VISION_MODE_AIM, 0.0f); /* 非法弹速应回退到 23.0f */
+    VisionSetFlag(COLOR_RED, VISION_MODE_AIM, 0.0f); /* 非法弹速应回退到当前实测默认弹速 17.0f */
     VisionSetBulletCount(42u);
     VisionSetIMUAltitude(imu_q, imu_gyro);
     VisionSend();
@@ -300,6 +300,7 @@ static void test_master_process_sp_protocol(void)
     TEST_ASSERT_NEAR(read_le_float(mock_usb_tx_last + 3u), cosf(half_pitch), 1e-5f);
     TEST_ASSERT_NEAR(read_le_float(mock_usb_tx_last + 11u), sinf(half_pitch), 1e-5f);
     TEST_ASSERT_NEAR(read_le_float(mock_usb_tx_last + 27u), 10.0f * TEST_DEG_TO_RAD, 1e-5f);
+    TEST_ASSERT_NEAR(VISION_DEFAULT_BULLET_SPEED_MPS, 17.0f, 1e-5f);
     TEST_ASSERT_NEAR(read_le_float(mock_usb_tx_last + 35u), VISION_DEFAULT_BULLET_SPEED_MPS, 1e-5f);
     uint16_t sent_count = (uint16_t)mock_usb_tx_last[39] | ((uint16_t)mock_usb_tx_last[40] << 8);
     assert(sent_count == 42u);
@@ -691,12 +692,119 @@ static void test_vision_controller(void)
     (void)0;
 }
 
+static void test_vision_yaw_error_fire_gate(void)
+{
+    VisionControllerInstance ctrl;
+    Vision_Controller_Config_s cfg = VisionControllerDefaultConfig();
+    cfg.fire_policy = VISION_FIRE_POLICY_MODE2_LEVEL;
+    cfg.yaw_fire_inhibit_deg = 2.0f;
+    cfg.yaw_fire_resume_deg = 1.5f;
+    VisionControllerInit(&ctrl, &cfg);
+
+    Vision_Gimbal_Feedback_s fb = {
+        .now_ms = 4000u,
+        .allow_control = 1u,
+        .vision_online = 1u,
+        .current_yaw_single_deg = 10.0f,
+        .current_yaw_total_deg = 10.0f,
+        .current_pitch_deg = 0.0f,
+    };
+    Vision_Recv_Data_s frame = {
+        .mode = VISION_RX_MODE_CONTROL_AND_FIRE,
+        .yaw = 11.8f, /* 初始偏差 +1.8 deg <= 2.0 deg */
+        .pitch = 10.0f, /* Pitch 偏差 10 deg 不应拦截开火 */
+    };
+    Vision_Fire_Event_s ev = {.sequence = 1u, .rx_tick_ms = 3995u};
+    Vision_Ctrl_Output_s out;
+
+    /* 首次进入同步基线 */
+    VisionControllerStep(&ctrl, &fb, &frame, 100u, 3995u, &ev, &out);
+    assert(out.tracking_valid == 0u && out.fire_active == 0u);
+
+    /* 1. 偏差 1.8 deg <= 2.0 deg，即使 Pitch 偏差 10 deg 仍允许开火 */
+    fb.now_ms = 4005u;
+    VisionControllerStep(&ctrl, &fb, &frame, 101u, 4004u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 1u);
+
+    /* 2. 目标切板跳变至偏差 +2.1 deg > 2.0 deg：立即禁火，但仍持续跟踪目标 */
+    frame.yaw = 12.1f;
+    ev.sequence = 2u;
+    ev.rx_tick_ms = 4009u;
+    fb.now_ms = 4010u;
+    VisionControllerStep(&ctrl, &fb, &frame, 102u, 4009u, &ev, &out);
+    assert(out.tracking_valid == 1u);
+    TEST_ASSERT_NEAR(out.yaw_target_deg, 12.1f, 1e-4f);
+    assert(out.fire_active == 0u && out.fire_edge_trigger == 0u);
+
+    /* 3. 追赶回落到 +1.8 deg（处于 (1.5, 2.0] 迟滞带内）：保持禁火防抖 */
+    frame.yaw = 11.8f;
+    fb.now_ms = 4015u;
+    VisionControllerStep(&ctrl, &fb, &frame, 103u, 4014u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 0u);
+
+    /* 4. 追赶进入 <= 1.5 deg：恢复允许开火，且不得补射被拦截的历史上升沿事件 sequence=2 */
+    frame.yaw = 11.5f;
+    fb.now_ms = 4020u;
+    VisionControllerStep(&ctrl, &fb, &frame, 104u, 4019u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 1u);
+    assert(out.fire_edge_trigger == 0u);
+
+    /* 5. 跨 ±180 deg 最短角差验证：当前 +179.0，目标 -178.5（实际差 +2.5 deg > 2.0）禁火；目标 -179.6（差 +1.4 <= 1.5）恢复 */
+    fb.current_yaw_single_deg = 179.0f;
+    fb.current_yaw_total_deg = 179.0f;
+    frame.yaw = -178.5f;
+    fb.now_ms = 4025u;
+    VisionControllerStep(&ctrl, &fb, &frame, 105u, 4024u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 0u);
+
+    frame.yaw = -179.6f;
+    fb.now_ms = 4030u;
+    VisionControllerStep(&ctrl, &fb, &frame, 106u, 4029u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 1u);
+
+    /* 6. 禁火锁存态下退出再重入自瞄，必须复位迟滞锁存（重入后 1.8 deg 可直接开火） */
+    fb.current_yaw_single_deg = 10.0f;
+    fb.current_yaw_total_deg = 10.0f;
+    frame.yaw = 13.0f;
+    fb.now_ms = 4035u;
+    VisionControllerStep(&ctrl, &fb, &frame, 107u, 4034u, &ev, &out);
+    assert(out.fire_active == 0u);
+
+    fb.allow_control = 0u;
+    fb.now_ms = 4040u;
+    VisionControllerStep(&ctrl, &fb, &frame, 107u, 4034u, &ev, &out);
+
+    fb.allow_control = 1u;
+    frame.yaw = 11.8f;
+    fb.now_ms = 4045u;
+    VisionControllerStep(&ctrl, &fb, &frame, 107u, 4034u, &ev, &out);
+    fb.now_ms = 4050u;
+    VisionControllerStep(&ctrl, &fb, &frame, 108u, 4049u, &ev, &out);
+    assert(out.tracking_valid == 1u && out.fire_active == 1u);
+
+    /* 7. 参数容错：resume > inhibit 时自动钳位到 inhibit，不死锁 */
+    cfg.yaw_fire_inhibit_deg = 1.0f;
+    cfg.yaw_fire_resume_deg = 2.5f;
+    VisionControllerInit(&ctrl, &cfg);
+    fb.now_ms = 4100u;
+    VisionControllerStep(&ctrl, &fb, &frame, 108u, 4095u, &ev, &out);
+    frame.yaw = 11.5f; /* 1.5 > 1.0 禁火 */
+    fb.now_ms = 4105u;
+    VisionControllerStep(&ctrl, &fb, &frame, 109u, 4104u, &ev, &out);
+    assert(out.fire_active == 0u);
+    frame.yaw = 10.9f; /* 0.9 <= 1.0 必须恢复 */
+    fb.now_ms = 4110u;
+    VisionControllerStep(&ctrl, &fb, &frame, 110u, 4109u, &ev, &out);
+    assert(out.fire_active == 1u);
+}
+
 int main(void)
 {
     test_vision_crc16();
     test_gimbal_frame_transform();
     test_master_process_sp_protocol();
     test_vision_controller();
+    test_vision_yaw_error_fire_gate();
     printf("PASS vision_isolated (all tasks)\n");
     return 0;
 }

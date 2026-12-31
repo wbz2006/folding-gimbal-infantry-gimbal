@@ -45,7 +45,7 @@
 #define VISION_TEST_BYPASS_HEAT_WHEN_INVALID 1U
 #endif
 #ifndef VISION_AUTO_FIRE_DEFAULT_RATE
-#define VISION_AUTO_FIRE_DEFAULT_RATE 8.0f
+#define VISION_AUTO_FIRE_DEFAULT_RATE 11.0f
 #endif
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
@@ -117,6 +117,9 @@ void RobotCMDInit()
     vision_cfg.fire_policy = VISION_FIRE_POLICY_MODE2_LEVEL;
     /* 2026-12-31 自旋装甲板实测：上位机 MPC 切板 acc_ff 峰值达 ±50 rad/s^2 且 38% 与追赶方向反向，先置 0 禁用 */
     vision_cfg.yaw_acc_ff_gain = 0.0f;
+    /* 2026-12-31 2.5m 小陀螺火控实测：装甲板半宽约 1.55deg（偏角投影 1.25~1.4deg），收紧 Yaw 误差迟滞禁火门控 */
+    vision_cfg.yaw_fire_inhibit_deg = 1.5f;
+    vision_cfg.yaw_fire_resume_deg = 1.0f;
     VisionControllerInit(&vision_ctrl, &vision_cfg);
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
@@ -238,7 +241,7 @@ static void RemoteControlSet(void)
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 调试用：遥控器连射固定 8 发/s，暂不参与热量控制。
-    shoot_cmd_send.shoot_rate = 8;
+    shoot_cmd_send.shoot_rate = 11;
 }
 
 static void VideoTransmissionControlSet(void)

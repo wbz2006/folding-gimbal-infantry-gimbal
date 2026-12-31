@@ -30,6 +30,8 @@ typedef struct
     float pitch_speed_ff_gain; /* pitch 速度前馈无量纲增益（默认 1.0f） */
     float yaw_acc_ff_gain;     /* yaw 角加速度前馈无量纲增益（默认 1.0f） */
     float pitch_acc_ff_gain;   /* pitch 角加速度前馈无量纲增益（默认 1.0f） */
+    float yaw_fire_inhibit_deg; /* Yaw 跟踪误差超过该阈值禁止自动开火，deg（<=0 表示关闭门控，默认 0.0f） */
+    float yaw_fire_resume_deg;  /* 禁火后回落到该阈值以内恢复允许开火，deg（默认 0.0f，自动夹至 [0, inhibit]） */
     Vision_Fire_Policy_e fire_policy;
 } Vision_Controller_Config_s;
 
@@ -90,6 +92,7 @@ typedef struct
     uint8_t frame_seen;
     uint8_t had_tracking;
     uint8_t fire_seq_ready;
+    uint8_t yaw_fire_inhibited;
     uint32_t last_frame_id;
     uint32_t seen_fire_seq;
     float hold_yaw_deg;

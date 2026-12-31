@@ -327,8 +327,8 @@ void GimbalInit(void)
         },
         .controller_param_init_config = {
             .angle_PID = {
-                /* 2026-12-31 自旋装甲板自瞄实测提速（静态辨识基线 0.25f，内环稳定无共振，提高至 0.35f 缩短切板收敛） */
-                .Kp = 0.35f,
+                /* 2026-12-31 切板抑过冲优化：由 0.35f 微调至 0.30f，配合内环 Kp 提高将串级带宽比拉到 3.5x 以上 */
+                .Kp = 0.30f,
                 .Ki = 0.0f,
                 .Kd = 0.0f,
                 .DeadBand = 0.0f,
@@ -338,13 +338,14 @@ void GimbalInit(void)
                 .MaxOut = 6.0f,
             },
             .speed_PID = {
-                /* 2026-12-30 静态辨识终版标准档（旧值：Kp=0.5f, Ki=0.0f, IntegralLimit=150.0f） */
-                .Kp = 1.50f,
-                .Ki = 9.0f,
+                /* 2026-12-31 切板抑过冲优化：Kp 1.50->2.20 增强制动刚度；Ki 9.0->4.0 且限幅 2.0->0.5 N*m
+                 * （动摩擦仅 0.13 N*m，0.5 足够消静差，彻底消除切板加速期积分蓄能推过头 +1.8 deg 的画龙过冲） */
+                .Kp = 2.20f,
+                .Ki = 4.0f,
                 .Kd = 0.0f,
                 .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit |
                            PID_Derivative_On_Measurement,
-                .IntegralLimit = 2.0f,
+                .IntegralLimit = 0.5f,
                 .MaxOut = 5.0f,
             },
             .other_angle_feedback_ptr = &gimbal_IMU_data->YawTotalAngle,

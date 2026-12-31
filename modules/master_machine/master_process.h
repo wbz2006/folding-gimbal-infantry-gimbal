@@ -34,7 +34,8 @@ typedef enum
 #define VISION_SP_HEAD_1 0x50u
 #define VISION_SP_WIRE_ANGLE_IS_RAD 1
 #define VISION_DMA_RECV_SIZE 255u
-#define VISION_DEFAULT_BULLET_SPEED_MPS 23.0f
+/* 2026-12-31 实弹标定：28000 摩擦轮实测初速 16~18 m/s，默认上行取中值 17.0 m/s（接裁判系统后自动用实测值覆盖） */
+#define VISION_DEFAULT_BULLET_SPEED_MPS 17.0f
 #define VISION_OFFLINE_TIMEOUT_MS 300u
 
 typedef enum

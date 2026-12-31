@@ -368,45 +368,85 @@ int main(void)
     NEAR(yaw_speed_feedforward, 60.0f * DEG2RAD, 1e-2f);
     assert(yaw_torque_feedforward > 0.1f);
 
-    /* 收到视觉 mode=2（跟踪并开火）：遥控左上档全自动连发，按 VISION_TEST_BYPASS_HEAT_WHEN_INVALID 编译期开关仲裁无裁判热控 */
+    /* 收到视觉 mode=2（跟踪并开火）但 Yaw 误差 15 deg > 1.5 deg：
+     * 下位机误差门控必须拦截开火（LOAD_STOP，vis_flags 不含 fire_active），但摩擦轮保持预转且云台继续追赶目标。 */
+    feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 60.0f, 0.0f, -6.0f, 0.0f, 0.0f);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    assert(shoot_cmd_send.friction_mode == FRICTION_ON);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
+    /* 门控拦截态遥测：ch6 原始 rx_mode==2，但 ch7 fire_active=0 (vis_flags=7)、ch9 load_mode=LOAD_STOP */
+    NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
+    NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */
+    NEAR(read_le_f32(uart7_last_frame + 12u), 15.0f, 1e-2f);             /* ch4 yaw_err */
+    NEAR(read_le_f32(uart7_last_frame + 20u), 2.0f, 1e-4f);              /* ch6 rx_mode == 2 */
+    NEAR(read_le_f32(uart7_last_frame + 24u), 7.0f, 1e-4f);              /* ch7 vis_flags: online|aim|track, fire=0 */
+    NEAR(read_le_f32(uart7_last_frame + 28u), 14.0f, 1e-4f);             /* ch8 ctrl: rc|rc_vis|ready */
+    NEAR(read_le_f32(uart7_last_frame + 32u), (float)LOAD_STOP, 1e-4f);  /* ch9 load_mode */
+#endif
+
+    /* 云台追赶至误差 +1.2 deg（处于 (1.0, 1.5] 迟滞带）：保持禁火 */
+    imu.Yaw = 23.8f;
+    imu.YawTotalAngle = 383.8f;
+    feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 60.0f, 0.0f, -6.0f, 0.0f, 0.0f);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+
+    /* 云台追赶至误差 +0.9 deg (<= 1.0 deg)：恢复自动连发，按 VISION_AUTO_FIRE_DEFAULT_RATE 输出 */
+    imu.Yaw = 24.1f;
+    imu.YawTotalAngle = 384.1f;
     feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 60.0f, 0.0f, -6.0f, 0.0f, 0.0f);
     tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
     tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
     assert(shoot_cmd_send.friction_mode == FRICTION_ON);
     assert(shoot_cmd_send.load_mode == LOAD_BURSTFIRE);
 #if VISION_TEST_BYPASS_HEAT_WHEN_INVALID
-    NEAR(shoot_cmd_send.shoot_rate, 8.0f, 1e-3f);
+    NEAR(shoot_cmd_send.shoot_rate, VISION_AUTO_FIRE_DEFAULT_RATE, 1e-3f);
 #else
     NEAR(shoot_cmd_send.shoot_rate, 0.0f, 1e-3f);
 #endif
 #if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
-    /* 核验 100 Hz 火控与拨弹盘联合诊断帧 16 路内容 */
+    /* 核验恢复开火后 100 Hz 火控与拨弹盘联合诊断帧 16 路内容 */
     NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
-    NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */
-    NEAR(read_le_f32(uart7_last_frame + 12u), 15.0f, 1e-2f);             /* ch4 yaw_err */
+    NEAR(read_le_f32(uart7_last_frame + 8u), 384.1f, 1e-2f);             /* ch3 yaw_actual */
+    NEAR(read_le_f32(uart7_last_frame + 12u), 0.9f, 1e-2f);              /* ch4 yaw_err */
     NEAR(read_le_f32(uart7_last_frame + 20u), 2.0f, 1e-4f);              /* ch6 rx_mode == 2 */
     NEAR(read_le_f32(uart7_last_frame + 24u), 15.0f, 1e-4f);             /* ch7 vis_flags */
     NEAR(read_le_f32(uart7_last_frame + 28u), 14.0f, 1e-4f);             /* ch8 ctrl: rc|rc_vis|ready */
     NEAR(read_le_f32(uart7_last_frame + 32u), (float)LOAD_BURSTFIRE, 1e-4f); /* ch9 load_mode */
-    assert(read_le_f32(uart7_last_frame + 60u) >= 3.0f);                 /* ch16 parse_ok_cnt */
+    assert(read_le_f32(uart7_last_frame + 60u) >= 5.0f);                 /* ch16 parse_ok_cnt */
 #elif VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
     /* 核验 100 Hz 自瞄 Yaw 诊断帧 16 路内容 */
     NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
-    NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */
-    NEAR(read_le_f32(uart7_last_frame + 12u), 15.0f, 1e-2f);             /* ch4 yaw_err */
+    NEAR(read_le_f32(uart7_last_frame + 8u), 384.1f, 1e-2f);             /* ch3 yaw_actual */
+    NEAR(read_le_f32(uart7_last_frame + 12u), 0.9f, 1e-2f);              /* ch4 yaw_err */
     NEAR(read_le_f32(uart7_last_frame + 20u), 60.0f * DEG2RAD, 1e-2f);   /* ch6 yaw_vel_ff */
     assert(read_le_f32(uart7_last_frame + 36u) > 0.1f);                  /* ch10 yaw_torque_ff */
     NEAR(read_le_f32(uart7_last_frame + 44u), 25.0f, 1e-2f);             /* ch12 rx_yaw */
     NEAR(read_le_f32(uart7_last_frame + 48u), 2.0f, 1e-4f);              /* ch13 rx_mode */
     NEAR(read_le_f32(uart7_last_frame + 52u), 15.0f, 1e-4f);             /* ch14 flags=online|aim|track|fire */
-    assert(read_le_f32(uart7_last_frame + 60u) >= 3.0f);                 /* ch16 parse_ok_cnt */
+    assert(read_le_f32(uart7_last_frame + 60u) >= 5.0f);                 /* ch16 parse_ok_cnt */
 #endif
+    /* 刚恢复开火后若误差再次扩到 +1.6 deg (> 1.5 deg)，必须立即再次拦截 */
+    imu.Yaw = 23.4f;
+    imu.YawTotalAngle = 383.4f;
+    feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 60.0f, 0.0f, -6.0f, 0.0f, 0.0f);
+    tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
+    assert(shoot_cmd_send.load_mode == LOAD_STOP);
+    /* 恢复基准 IMU 角度供后续 3.05 切板测试使用 */
+    imu.Yaw = 10.0f;
+    imu.YawTotalAngle = 370.0f;
 
-    /* 3.05 切板大误差反向前馈防护（实机小陀螺问题回归）：
+    /* 3.05 切板大误差反向前馈防护 + Yaw 串级抑过冲参数检查（实机小陀螺问题回归）：
+     *      - 提高内环刚度并收紧速度环积分限幅，消除切板回拉 +1.8 deg 积分惯性过冲；
      *      - 上位机 acc_ff 默认增益为 0，+35 rad/s^2 尖峰不得污染力矩前馈；
      *      - 当 |err| >= 2.0 deg（目标切板至 0.0 deg，err = -10 deg）而上位机发反向 +100 deg/s vel_ff 时，
      *        反向速度前馈必须被屏蔽，绝不产生正向倒车力矩；
      *      - 当进入平滑跟踪带 |err| < 2.0 deg（err = -1.0 deg）时，vel_ff 正常生效。 */
+    assert(yaw_motor->angle_PID.Kp <= 0.32f);
+    assert(yaw_motor->speed_PID.Kp >= 2.0f);
+    assert(yaw_motor->speed_PID.IntegralLimit <= 0.6f);
     feed_sp_vision(VISION_RX_MODE_CONTROL, 0.0f, 100.0f, 2000.0f, -6.0f, 0.0f, 0.0f);
     tick_all(0.0f, true, RC_SW_UP, RC_SW_MID, 0, false, 0, 0, 0);
     NEAR(gimbal_vision_ff_send.yaw_acc_ff_rad_s2, 0.0f, 1e-5f);
@@ -432,11 +472,15 @@ int main(void)
     imu.Gyro[2] = 0.0f;
 
     /* 4. 图传高优先级随时打断遥控器（即使遥控器在左中档，图传一上线立刻接管 WASD、键鼠与右键自瞄） */
-    /* 先触发图传 Key_E 选定 LOAD_1_BULLET 并按左键，使 shoot_cmd_send 带有图传 bullet_speed 与 LOAD_1_BULLET */
-    tick_all(0.0f, true, RC_SW_MID, RC_SW_UP, 0, true, 1, 0, (uint16_t)(1u | (1u << 7))); /* W + E */
+    /* 先触发图传 Key_E 选定 LOAD_1_BULLET 并按左键+右键自瞄（大 Yaw 偏差 15 deg 下操作手左键仍不受自瞄误差门控拦截） */
+    feed_sp_vision(VISION_RX_MODE_CONTROL_AND_FIRE, 25.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    tick_all(0.0f, true, RC_SW_MID, RC_SW_UP, 0, true, 1, 1, (uint16_t)(1u | (1u << 7))); /* W + E + L + R */
     assert(chassis_cmd_send.vx < -1000.0f); /* 图传 W 键生效 */
-    assert(yaw_speed_feedforward == 0.0f);  /* 图传未按右键时非自瞄，前馈清零 */
     assert(shoot_cmd_send.bullet_speed != BULLET_SPEED_NONE);
+    assert(shoot_cmd_send.load_mode == LOAD_1_BULLET);
+    /* 松开右键退出自瞄后前馈清零 */
+    tick_all(0.0f, true, RC_SW_MID, RC_SW_UP, 0, true, 1, 0, (uint16_t)(1u | (1u << 7))); /* W + E + L */
+    assert(yaw_speed_feedforward == 0.0f);  /* 图传未按右键时非自瞄，前馈清零 */
     assert(shoot_cmd_send.load_mode == LOAD_1_BULLET);
 
     /* 图传掉线切回遥控器中档后：必须无残留图传 bullet_speed 与 LOAD_1_BULLET */

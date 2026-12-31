@@ -226,8 +226,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 4000);
             break;
         default: // 弹速未配置时保持关闭
-            DJIMotorSetRef(friction_l, 28000);
-            DJIMotorSetRef(friction_r, 28000);
+            DJIMotorSetRef(friction_l, 32000);
+            DJIMotorSetRef(friction_r, 32000);
             break;
         }
     }

@@ -74,6 +74,8 @@ Vision_Controller_Config_s VisionControllerDefaultConfig(void)
         .pitch_speed_ff_gain = 1.0f,
         .yaw_acc_ff_gain = 1.0f,
         .pitch_acc_ff_gain = 1.0f,
+        .yaw_fire_inhibit_deg = 0.0f,
+        .yaw_fire_resume_deg = 0.0f,
         .fire_policy = VISION_FIRE_POLICY_MODE2_LEVEL,
     };
     return cfg;
@@ -95,6 +97,7 @@ void VisionControllerReset(VisionControllerInstance *inst, float current_yaw_tot
     inst->frame_seen = 0u;
     inst->had_tracking = 0u;
     inst->fire_seq_ready = 0u;
+    inst->yaw_fire_inhibited = 0u;
     inst->hold_yaw_deg = isfinite(current_yaw_total_deg) ? current_yaw_total_deg : 0.0f;
     inst->hold_pitch_deg = isfinite(current_pitch_deg)
                                ? VisionClamp(current_pitch_deg, inst->cfg.pitch_min_deg, inst->cfg.pitch_max_deg)
@@ -128,6 +131,7 @@ void VisionControllerStep(VisionControllerInstance *inst,
         inst->frame_seen = 0u;
         inst->had_tracking = 0u;
         inst->fire_seq_ready = 0u;
+        inst->yaw_fire_inhibited = 0u;
         inst->last_frame_id = frame_id;
         if (fire_event != NULL)
             inst->seen_fire_seq = fire_event->sequence;
@@ -145,6 +149,7 @@ void VisionControllerStep(VisionControllerInstance *inst,
         inst->active = 1u;
         inst->frame_seen = 0u;
         inst->had_tracking = 0u;
+        inst->yaw_fire_inhibited = 0u;
         inst->last_frame_id = frame_id;
         inst->hold_yaw_deg = cur_yaw_total;
         inst->hold_pitch_deg = cur_pitch;
@@ -182,6 +187,7 @@ void VisionControllerStep(VisionControllerInstance *inst,
 
     if (!tracking_valid)
     {
+        inst->yaw_fire_inhibited = 0u;
         if (fire_event != NULL)
             inst->seen_fire_seq = fire_event->sequence;
         out->tracking_valid = 0u;
@@ -192,7 +198,8 @@ void VisionControllerStep(VisionControllerInstance *inst,
 
     /* 3. 世界系绝对 Yaw 按最短路径差映射到多圈 YawTotalAngle，带死区与单帧限幅防坏帧。 */
     float target_yaw_abs = frame->yaw * inst->cfg.yaw_dir;
-    float yaw_error = VisionWrapDeg180(target_yaw_abs - cur_yaw_single);
+    float yaw_error_raw = VisionWrapDeg180(target_yaw_abs - cur_yaw_single);
+    float yaw_error = yaw_error_raw;
     if (inst->cfg.yaw_deadband_deg > 0.0f && fabsf(yaw_error) <= inst->cfg.yaw_deadband_deg)
         yaw_error = 0.0f;
     float max_step = (inst->cfg.yaw_max_step_deg > 0.0f) ? inst->cfg.yaw_max_step_deg : 90.0f;
@@ -233,17 +240,46 @@ void VisionControllerStep(VisionControllerInstance *inst,
     out->yaw_acc_ff_rad_s2 = yaw_acc_ff;
     out->pitch_acc_ff_rad_s2 = pitch_acc_ff;
 
-    /* 5. 开火策略输出与上升沿去重（不积压、不补射过期事件）。 */
-    if (inst->cfg.fire_policy == VISION_FIRE_POLICY_MODE12_BURST)
-        out->fire_active = 1u;
+    /* 5. Yaw 跟踪误差迟滞禁火门控（> inhibit 禁火，回落 <= resume 恢复；<= 0 关闭）。 */
+    const float inhibit_deg = inst->cfg.yaw_fire_inhibit_deg;
+    if (isfinite(inhibit_deg) && inhibit_deg > 0.0f)
+    {
+        float resume_deg = inst->cfg.yaw_fire_resume_deg;
+        if (!isfinite(resume_deg) || resume_deg < 0.0f)
+            resume_deg = 0.0f;
+        else if (resume_deg > inhibit_deg)
+            resume_deg = inhibit_deg;
+
+        const float abs_yaw_err = fabsf(yaw_error_raw);
+        if (abs_yaw_err > inhibit_deg)
+            inst->yaw_fire_inhibited = 1u;
+        else if (abs_yaw_err <= resume_deg)
+            inst->yaw_fire_inhibited = 0u;
+    }
     else
-        out->fire_active = (frame->mode == VISION_RX_MODE_CONTROL_AND_FIRE) ? 1u : 0u;
+    {
+        inst->yaw_fire_inhibited = 0u;
+    }
+
+    /* 6. 开火策略输出与上升沿去重（不积压、不补射过期事件，受 Yaw 误差门控约束）。 */
+    const uint8_t fire_allowed = (inst->yaw_fire_inhibited == 0u) ? 1u : 0u;
+    if (fire_allowed)
+    {
+        if (inst->cfg.fire_policy == VISION_FIRE_POLICY_MODE12_BURST)
+            out->fire_active = 1u;
+        else
+            out->fire_active = (frame->mode == VISION_RX_MODE_CONTROL_AND_FIRE) ? 1u : 0u;
+    }
+    else
+    {
+        out->fire_active = 0u;
+    }
 
     if (fire_event != NULL && inst->fire_seq_ready &&
         fire_event->sequence != 0u && fire_event->sequence != inst->seen_fire_seq)
     {
         inst->seen_fire_seq = fire_event->sequence;
-        if (VisionTickFresh(fb->now_ms, fire_event->rx_tick_ms, inst->cfg.control_timeout_ms))
+        if (fire_allowed && VisionTickFresh(fb->now_ms, fire_event->rx_tick_ms, inst->cfg.control_timeout_ms))
             out->fire_edge_trigger = 1u;
     }
 }
