@@ -121,11 +121,14 @@ static void Velocity(float expected)
     assert(loader->motor_send_mailbox.Kp == 0 && loader->motor_send_mailbox.Kd > 0);
 }
 
-static void LoaderStopped(void)
+static void LoaderBraked(void)
 {
-    assert(loader->stop_flag == MOTOR_STOP);
+    assert(loader->stop_flag == MOTOR_ENALBED);
+    assert(loader->mit_config.position_des == 0.0f && loader->mit_config.kp == 0.0f);
+    assert(loader->mit_config.velocity_des == 0.0f && loader->mit_config.torque_des == 0.0f);
+    assert(loader->mit_config.kd == LOADER_BRAKE_KD && LOADER_BRAKE_KD > 0.0f && LOADER_BRAKE_KD <= 0.5f);
     DMMotorControl();
-    assert(loader->motor_send_mailbox.Kp == 0 && loader->motor_send_mailbox.Kd == 0);
+    assert(loader->motor_send_mailbox.Kp == 0 && loader->motor_send_mailbox.Kd > 0);
     assert(loader->motor_send_mailbox.velocity_des == 2047);
     assert(loader->motor_send_mailbox.torque_des == 2047);
 }
@@ -222,8 +225,7 @@ int main(void)
     PublishShootCommand(command); ShootTask(); Velocity(LOADER_MAX_SPEED_RAD_S);
     command.load_mode = LOAD_STOP;
     PublishShootCommand(command); ShootTask();
-    assert(loader->stop_flag == MOTOR_STOP);
-    DMMotorControl(); assert(loader->motor_send_mailbox.Kd == 0);
+    LoaderBraked();
     command.load_mode = LOAD_BURSTFIRE;
     command.shoot_rate = 8;
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
@@ -359,7 +361,7 @@ int main(void)
     command.friction_mode = FRICTION_ON;
     command.load_mode = LOAD_STOP;
     command.shoot_rate = 8;
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_1_BULLET;
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     for (unsigned i = 0; i < 3; ++i)
@@ -371,14 +373,14 @@ int main(void)
     DMFeedback(-25.0f * DEGREE_2_RAD, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(-0.55f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     for (unsigned i = 0; i < 3; ++i)
     {
-        PublishShootCommand(command); ShootTask(); LoaderStopped();
+        PublishShootCommand(command); ShootTask(); LoaderBraked();
     }
 
     command.load_mode = LOAD_STOP;
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_1_BULLET;
     const float second_start = loader->measure.position;
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
@@ -386,7 +388,7 @@ int main(void)
     DMFeedback(second_start - 0.2f, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(second_start - PI2 / NUM_PER_CIRCLE - 0.02f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
 
     command.load_mode = LOAD_3_BULLET;
     const float triple_start = loader->measure.position;
@@ -400,7 +402,7 @@ int main(void)
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     command.load_mode = LOAD_STOP;
     DMFeedback(triple_start - 3.0f * PI2 / NUM_PER_CIRCLE - 0.02f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.shoot_rate = 8;
 
     DMFeedback(0, 1);
@@ -411,7 +413,7 @@ int main(void)
     DMFeedback(0, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(-0.55f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_STOP;
     PublishShootCommand(command); ShootTask();
 
@@ -421,7 +423,7 @@ int main(void)
     DMFeedback(DM_P_MAX - 0.1f, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(DM_P_MAX - 0.35f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_STOP;
     PublishShootCommand(command); ShootTask();
     DMFeedback(DM_P_MAX - 0.2f, 1);
@@ -434,7 +436,7 @@ int main(void)
     DMFeedback(DM_P_MAX - 0.6f, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(DM_P_MAX - 1.8f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
 
     command.load_mode = LOAD_STOP;
     PublishShootCommand(command); ShootTask();
@@ -447,13 +449,13 @@ int main(void)
     command.shoot_mode = SHOOT_ON;
     command.load_mode = LOAD_STOP;
     DMFeedback(-1.0f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_1_BULLET;
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(-1.3f, 1);
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     DMFeedback(-1.55f, 1);
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
 
     command.load_mode = LOAD_STOP;
     PublishShootCommand(command); ShootTask();
@@ -463,13 +465,13 @@ int main(void)
     PublishShootCommand(command); ShootTask(); Stopped();
     FrictionFeedback();
     command.load_mode = LOAD_STOP;
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     command.load_mode = LOAD_1_BULLET;
     PublishShootCommand(command); ShootTask(); Velocity(-8.0f * PI2 / NUM_PER_CIRCLE);
     shoot_cmd_daemon->temp_count = 0;
     ShootTask(); Stopped();
     command.load_mode = LOAD_STOP;
-    PublishShootCommand(command); ShootTask(); LoaderStopped();
+    PublishShootCommand(command); ShootTask(); LoaderBraked();
     puts("PASS production finite shots: one/three bullet travel, click latching, held-key suppression, reverse movement, position wrap and interruption recovery");
     puts("PASS production shooter + real DJI/DM drivers: driver-owned enable retry, deferred requests, reconnect, stop/disable cancellation, zero output, faults and MIT control");
 }

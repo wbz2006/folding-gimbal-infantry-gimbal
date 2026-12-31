@@ -71,6 +71,8 @@ static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
 static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
+static Subscriber_t *shoot_loader_dbg_sub;   // 拨弹盘实测观测订阅者
+static Shoot_Loader_Debug_s shoot_loader_dbg_recv;
 static DaemonInstance *gimbal_feedback_daemon, *shoot_feedback_daemon;
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
@@ -122,6 +124,8 @@ void RobotCMDInit()
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+    shoot_loader_dbg_sub = SubRegister(SHOOT_LOADER_DBG_TOPIC, sizeof(Shoot_Loader_Debug_s));
+    memset(&shoot_loader_dbg_recv, 0, sizeof(shoot_loader_dbg_recv));
     heat_data_pub = PubRegister(HEAT_CONTROL_DATA_TOPIC, sizeof(HeatControlData_s));
     HeatControlInit(&heat_control, NULL);
     Daemon_Init_Config_s feedback_daemon_config = {
@@ -234,7 +238,7 @@ static void RemoteControlSet(void)
     else
         shoot_cmd_send.load_mode = LOAD_STOP;
     // 调试用：遥控器连射固定 8 发/s，暂不参与热量控制。
-    shoot_cmd_send.shoot_rate = 18;
+    shoot_cmd_send.shoot_rate = 8;
 }
 
 static void VideoTransmissionControlSet(void)
@@ -476,6 +480,7 @@ void RobotCMDTask()
 #endif // GIMBAL_BOARD
     if (SubGetMessage(shoot_feed_sub, &shoot_fetch_data))
         DaemonReload(shoot_feedback_daemon);
+    (void)SubGetMessage(shoot_loader_dbg_sub, &shoot_loader_dbg_recv);
     if (SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data))
         DaemonReload(gimbal_feedback_daemon);
 
@@ -555,7 +560,44 @@ void RobotCMDTask()
     VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM, bullet_mps);
     VisionSend();
 
-#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
+    Vision_Recv_Data_s rx_snap = {0};
+    uint32_t rx_frame_id = 0U;
+    uint32_t rx_tick_ms = 0U;
+    (void)VisionGetTimedSnapshot(&rx_snap, &rx_frame_id, &rx_tick_ms);
+    const uint32_t now_ms = HAL_GetTick();
+    const uint8_t vis_online = VisionIsOnline();
+    const uint8_t vis_flags = (uint8_t)((vis_online ? 1U : 0U) |
+                                        (vision_aim_last ? 2U : 0U) |
+                                        (vision_last_out.tracking_valid ? 4U : 0U) |
+                                        (vision_last_out.fire_active ? 8U : 0U));
+    const bool rc_vis_now = !vtx_online && rc_online &&
+                            switch_is_up(rc_data[TEMP].rc.switch_left);
+    const uint8_t ctrl_flags = (uint8_t)((vtx_online ? 1U : 0U) |
+                                         (rc_online ? 2U : 0U) |
+                                         (rc_vis_now ? 4U : 0U) |
+                                         (robot_state == ROBOT_READY ? 8U : 0U));
+    const float yaw_actual = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+    const Vision_Fire_Diag_s fire_diag = {
+        .timestamp_ms = (float)now_ms,
+        .yaw_target_deg = gimbal_cmd_send.yaw,
+        .yaw_actual_deg = yaw_actual,
+        .yaw_err_deg = gimbal_cmd_send.yaw - yaw_actual,
+        .yaw_vel_actual_rad_s = gimbal_fetch_data.gimbal_imu_data.Gyro[2],
+        .vision_rx_mode = (float)rx_snap.mode,
+        .vision_flags = (float)vis_flags,
+        .ctrl_source_flags = (float)ctrl_flags,
+        .shoot_load_mode = (float)shoot_cmd_send.load_mode,
+        .shoot_rate_cmd = shoot_cmd_send.shoot_rate,
+        .loader_stop_flag = (float)shoot_loader_dbg_recv.stop_flag,
+        .loader_vel_des_rad_s = shoot_loader_dbg_recv.vel_des_rad_s,
+        .loader_vel_meas_rad_s = shoot_loader_dbg_recv.vel_meas_rad_s,
+        .loader_torque_meas_nm = shoot_loader_dbg_recv.torque_meas_nm,
+        .vision_frame_age_ms = (rx_frame_id > 0U) ? (float)(now_ms - rx_tick_ms) : -1.0f,
+        .vision_parse_ok_cnt = (float)vision_debug_parse_ok_cnt,
+    };
+    VisionTelemetryPollFireDiag(&fire_diag);
+#elif VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
     Vision_Recv_Data_s rx_snap = {0};
     uint32_t rx_frame_id = 0U;
     uint32_t rx_tick_ms = 0U;

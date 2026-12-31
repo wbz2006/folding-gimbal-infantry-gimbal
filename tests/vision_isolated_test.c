@@ -370,6 +370,37 @@ static void test_master_process_sp_protocol(void)
         VisionTelemetryPollYawDiag(&mock_diag);
     assert(mock_uart7_tx_count == 1u && mock_uart7_last_len == 68u);
 
+    /* 1.3 火控与拨弹盘联合诊断 16 路打包与 100 Hz 分频校验 */
+    Vision_Fire_Diag_s mock_fdiag = {
+        .timestamp_ms = 2345.0f,
+        .yaw_target_deg = 12.0f,
+        .yaw_actual_deg = 11.5f,
+        .yaw_err_deg = 0.5f,
+        .yaw_vel_actual_rad_s = 0.8f,
+        .vision_rx_mode = 1.0f,
+        .vision_flags = 7.0f,
+        .ctrl_source_flags = 14.0f,
+        .shoot_load_mode = 0.0f,
+        .shoot_rate_cmd = 8.0f,
+        .loader_stop_flag = 0.0f,
+        .loader_vel_des_rad_s = 0.0f,
+        .loader_vel_meas_rad_s = -4.2f,
+        .loader_torque_meas_nm = -0.3f,
+        .vision_frame_age_ms = 6.0f,
+        .vision_parse_ok_cnt = 321.0f,
+    };
+    memset(jf_buf, 0, sizeof(jf_buf));
+    assert(VisionTelemetryBuildFireDiagJustFloat(&mock_fdiag, jf_buf) == VISION_TELEMETRY_FRAME_SIZE);
+    assert(jf_buf[64] == 0x00u && jf_buf[65] == 0x00u && jf_buf[66] == 0x80u && jf_buf[67] == 0x7Fu);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 20u), 1.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 28u), 14.0f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 48u), -4.2f, 1e-4f);
+    TEST_ASSERT_NEAR(read_le_float(jf_buf + 60u), 321.0f, 1e-4f);
+    mock_uart7_tx_count = 0u;
+    for (int i = 0; i < 2; ++i)
+        VisionTelemetryPollFireDiag(&mock_fdiag);
+    assert(mock_uart7_tx_count == 1u && mock_uart7_last_len == 68u);
+
     /* 2. USB 发送忙锁死与 reset_cbk 重枚举恢复 */
     uint32_t busy_before = vision_debug_tx_busy_skip_cnt;
     VisionSend(); /* 上一帧未完成 tx_cbk，必须跳过 */

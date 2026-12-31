@@ -48,7 +48,8 @@ static Publisher_t *shoot_test_pub;
 #define NEAR(a, b, tol) assert(fabsf((a) - (b)) <= (tol))
 #define DEG2RAD 0.01745329252f
 
-#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG || \
+    VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
 static float read_le_f32(const uint8_t *buf)
 {
     float v = 0.0f;
@@ -280,7 +281,8 @@ int main(void)
     assert(lower_pitch_motor->mit_config.position_des > 0.080f);
     assert(usb_tx_cnt >= usb_before + 4u && usb_tx_last_len == 43u);
     assert(Vision_Verify_CRC16_Check_Sum(usb_tx_last, 43u) == 1u);
-#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG || \
+    VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
     assert(uart7_tx_cnt == u7_before + 2u && uart7_last_len == 68u);
 #else
     assert(uart7_tx_cnt == u7_before + 1u && uart7_last_len == 68u);
@@ -377,7 +379,17 @@ int main(void)
 #else
     NEAR(shoot_cmd_send.shoot_rate, 0.0f, 1e-3f);
 #endif
-#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
+#if VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_FIRE_DIAG
+    /* 核验 100 Hz 火控与拨弹盘联合诊断帧 16 路内容 */
+    NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
+    NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */
+    NEAR(read_le_f32(uart7_last_frame + 12u), 15.0f, 1e-2f);             /* ch4 yaw_err */
+    NEAR(read_le_f32(uart7_last_frame + 20u), 2.0f, 1e-4f);              /* ch6 rx_mode == 2 */
+    NEAR(read_le_f32(uart7_last_frame + 24u), 15.0f, 1e-4f);             /* ch7 vis_flags */
+    NEAR(read_le_f32(uart7_last_frame + 28u), 14.0f, 1e-4f);             /* ch8 ctrl: rc|rc_vis|ready */
+    NEAR(read_le_f32(uart7_last_frame + 32u), (float)LOAD_BURSTFIRE, 1e-4f); /* ch9 load_mode */
+    assert(read_le_f32(uart7_last_frame + 60u) >= 3.0f);                 /* ch16 parse_ok_cnt */
+#elif VISION_TELEMETRY_MODE == VISION_TELEMETRY_MODE_YAW_DIAG
     /* 核验 100 Hz 自瞄 Yaw 诊断帧 16 路内容 */
     NEAR(read_le_f32(uart7_last_frame + 4u), 385.0f, 1e-2f);             /* ch2 yaw_target */
     NEAR(read_le_f32(uart7_last_frame + 8u), 370.0f, 1e-2f);             /* ch3 yaw_actual */

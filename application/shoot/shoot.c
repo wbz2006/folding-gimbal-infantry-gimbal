@@ -3,6 +3,7 @@
 
 #include "dji_motor.h"
 #include "dmmotor.h"
+#include "vision_telemetry.h"
 #include "message_center.h"
 #include "daemon.h"
 #include "general_def.h"
@@ -14,6 +15,7 @@ static DJIMotorInstance *friction_l, *friction_r;
 static DMMotorInstance *loader;
 #define LOADER_MAX_SPEED_RAD_S 6.0f
 #define LOADER_MIT_KD 0.7f
+#define LOADER_BRAKE_KD 0.5f
 #define LOADER_FIXED_SHOT_RATE 8.0f
 
 static loader_mode_e last_load_mode = LOAD_STOP;
@@ -21,10 +23,26 @@ static float loader_remaining_angle;
 static float loader_last_position;
 
 static Publisher_t *shoot_pub;
+static Publisher_t *shoot_loader_dbg_pub;
 static Shoot_Ctrl_Cmd_s shoot_cmd_recv; // 来自cmd的发射控制信息
 static Subscriber_t *shoot_sub;
 static Shoot_Upload_Data_s shoot_feedback_data; // 来自cmd的发射控制信息
 static DaemonInstance *shoot_cmd_daemon;
+
+static void ShootPublishLoaderDebug(void)
+{
+    if (shoot_loader_dbg_pub == NULL)
+        return;
+    Shoot_Loader_Debug_s dbg = {0};
+    if (loader != NULL)
+    {
+        dbg.stop_flag = (loader->stop_flag == MOTOR_ENALBED) ? 1U : 0U;
+        dbg.vel_des_rad_s = (loader->stop_flag == MOTOR_ENALBED) ? loader->mit_config.velocity_des : 0.0f;
+        dbg.vel_meas_rad_s = loader->measure.velocity;
+        dbg.torque_meas_nm = loader->measure.torque;
+    }
+    PubPushMessage(shoot_loader_dbg_pub, &dbg);
+}
 
 void ShootInit()
 {
@@ -80,6 +98,7 @@ void ShootInit()
     DMMotorStop(loader);
 
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+    shoot_loader_dbg_pub = PubRegister(SHOOT_LOADER_DBG_TOPIC, sizeof(Shoot_Loader_Debug_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     Daemon_Init_Config_s cmd_daemon_config = {
         .reload_count = DAEMON_COUNT_FROM_MS(APP_COMMAND_TIMEOUT_MS),
@@ -122,6 +141,7 @@ void ShootTask()
         // CMD 会因拨盘失能下发 SHOOT_OFF，硬件使能恢复不能依赖 SHOOT_ON。
         if (fault->comm_fault_flags == APP_COMM_FAULT_NONE)
             DMMotorRequestEnable(loader);
+        ShootPublishLoaderDebug();
         PubPushMessage(shoot_pub, &shoot_feedback_data);
         return;
     }
@@ -180,7 +200,11 @@ void ShootTask()
             DMMotorEnable(loader);
         }
         else
-            DMMotorStop(loader);
+        {
+            /* SHOOT_ON 下采用 MIT 零速纯阻尼主动刹停（Kp=0 不堵转），急停/故障仍由 DMMotorStop 卸力 */
+            DMMotorSetMITRef(loader, 0.0f, 0.0f, 0.0f, LOADER_BRAKE_KD, 0.0f);
+            DMMotorEnable(loader);
+        }
     }
 
     // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
@@ -213,5 +237,6 @@ void ShootTask()
         DJIMotorSetRef(friction_r, 0);
     }
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
+    ShootPublishLoaderDebug();
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
 }
